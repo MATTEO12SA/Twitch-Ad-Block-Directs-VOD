@@ -3,7 +3,7 @@
 ## Version 38.0.6 — 28 novembre 2026
 
 - Base : 38.0.5 (commit `28491b4`). Ajouts : `isPageHidden`, `keepPageVisibleForTwitch` (propriétés `hidden`, `webkitHidden`, `visibilityState`, `webkitVisibilityState` du document toujours « visibles » pour Twitch, aucun événement bloqué), `RecoverySegmentsAt` et `RecoverySegmentsMaxAgeMs` (30 s), vidage de la réserve en fin de coupure, contrôle d'image figée suspendu dans un onglet caché, temps écoulé déduit du saut de position.
-- Corps du moteur : SHA-256 `c1ef10a815c3874f46be1b18a45e2536ee8ed66f5be8ffb772f2046da4b91d2a`.
+- Corps du moteur : SHA-256 `520a1e19182c62805ef678c62aad5a21140f4410a01c86f0549d2be6c6a22b53`.
 - Trois nouveaux tests, qui échouent tous sur la 38.0.5 : visibilité (Twitch voit une page visible, le moteur voit le véritable état, option de retour arrière, aucune lecture directe de `document.hidden` dans le moteur) ; réserve de segments (rejouée si elle a 10 s, pas si elle a 31 s, vidée en fin de coupure) ; onglet caché (contrôle d'image figée suspendu, saut de position corrigé du temps écoulé).
 - **94 tests Node réussis** et **128 scénarios natifs réussis**.
 - Essais réels sur Twitch, onglet caché simulé (outil qui remplace `hidden` / `visibilityState` du document avant tout script, puis envoie `visibilitychange`) :

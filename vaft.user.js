@@ -2191,19 +2191,23 @@
                 playerBufferState.wedgeActions = 0;
             }
             playerBufferState.wedgePrevInAdBreak = wedgeInAd;
+            // MATTEO12SA: Chromium stops decoding the video of a hidden tab (outside picture-in-picture) while the
+            // sound and currentTime go on, which looks exactly like a wedge: a stream playing fine in the background
+            // got a pause/play and then a hard reload, and stayed stopped until the tab was shown. Hidden ticks are
+            // skipped and the frame baseline and evidence are dropped, so the first visible ticks do not compare
+            // frames across the hidden span; the watch window is not used up meanwhile.
+            // Same fix as xBandaku/TwitchAdSolutions 68.5.49 (issue 74, seen live on Chrome).
+            const wedgeTabHidden = isPageHidden() && !document.pictureInPictureElement;
+            if (wedgeTabHidden) {
+                playerBufferState.wedgeLastTime = -1;
+                playerBufferState.wedgeLastFrames = -1;
+                playerBufferState.wedgeEvidence = 0;
+                playerBufferState.wedgeHealthy = 0;
+            }
             if (!DisablePostBreakWedge && !wedgeInAd && (playerBufferState.wedgeEvalsRemaining || 0) > 0
                 && !playerBufferState.userPauseIntent && playerForMonitoringBuffering
-                && playerForMonitoringBuffering.state?.props?.content?.type === 'live') {
-                // MATTEO12SA: Chromium stops decoding the video of a hidden tab (outside picture-in-picture) while
-                // the sound and currentTime go on, which looks exactly like a wedge: a stream playing fine in the
-                // background got a pause/play and then a hard reload, and stayed stopped until the tab was shown.
-                // Hidden ticks are skipped and the frame baseline is dropped, so the first visible tick does not
-                // compare frames across the hidden span; the watch window is not used up meanwhile.
-                // Same fix as xBandaku/TwitchAdSolutions 68.5.49 (issue 74, seen live on Chrome).
-                if (isPageHidden() && !document.pictureInPictureElement) {
-                    playerBufferState.wedgeLastTime = -1;
-                    playerBufferState.wedgeLastFrames = -1;
-                } else try {
+                && playerForMonitoringBuffering.state?.props?.content?.type === 'live' && !wedgeTabHidden) {
+                try {
                     const wv = playerForMonitoringBuffering.player?.getHTMLVideoElement?.();
                     // Only evaluable when the element is actively presenting: playing, has a video track,
                     // decoded metadata, and exposes the playback-quality API. Otherwise wait (don't burn budget).

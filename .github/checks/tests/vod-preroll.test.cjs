@@ -61,7 +61,7 @@ test('release metadata keeps the existing installation and main update URLs', ()
 test('live engine is upstream vaft 68.5.7 with only the documented changes', () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        'c1ef10a815c3874f46be1b18a45e2536ee8ed66f5be8ffb772f2046da4b91d2a');
+        '520a1e19182c62805ef678c62aad5a21140f4410a01c86f0549d2be6c6a22b53');
     // No direct console call is left in the engine: everything is tagged.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     assert.ok(body.includes('${vaftLog.toString()}'));
@@ -413,9 +413,11 @@ test('recovery segments: fresh ones are replayed, old ones and an earlier break 
 // 38.0.6: background tabs must not trigger the wedge recovery or the drift catch-up.
 test('hidden tab: no wedge recovery, no false position jump', () => {
     const wedge = legacySource.match(/\/\/ Post-break video-wedge recovery[\s\S]*?\/\/ Loading-circle health check/)?.[0] || '';
-    assert.match(wedge, /if \(isPageHidden\(\) && !document\.pictureInPictureElement\) \{\n\s*playerBufferState\.wedgeLastTime = -1;\n\s*playerBufferState\.wedgeLastFrames = -1;\n\s*\} else try \{/);
+    assert.match(wedge, /const wedgeTabHidden = isPageHidden\(\) && !document\.pictureInPictureElement;\n\s*if \(wedgeTabHidden\) \{\n\s*playerBufferState\.wedgeLastTime = -1;\n\s*playerBufferState\.wedgeLastFrames = -1;\n\s*playerBufferState\.wedgeEvidence = 0;\n\s*playerBufferState\.wedgeHealthy = 0;\n\s*\}/);
+    assert.match(wedge, /content\?\.type === 'live' && !wedgeTabHidden\) \{/);
     // The skip comes before any evaluation, so the watch window is not used up while hidden.
     assert.ok(wedge.indexOf('isPageHidden()') < wedge.indexOf('wedgeEvalsRemaining--'));
+    assert.doesNotMatch(wedge, /else try/);
     assert.match(legacySource, /const positionGain = position - playerBufferState\.position - \(playerBufferState\.positionSampledAt \? \(Date\.now\(\) - playerBufferState\.positionSampledAt\) \/ 1000 : 0\);/);
     assert.match(legacySource, /playerBufferState\.position > 0 && positionGain > 5 &&/);
     assert.match(legacySource, /playerBufferState\.positionSampledAt = Date\.now\(\);\/\/ MATTEO12SA\n\s*playerBufferState\.position = position;/);

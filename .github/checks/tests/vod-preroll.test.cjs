@@ -57,11 +57,16 @@ test('release metadata keeps the existing installation and main update URLs', ()
 //  10. 38.0.6: the page is reported visible to Twitch, which lowered a hidden tab to 360p, while the engine reads
 //      the real state through isPageHidden(); recovery segments are emptied at break end and never replayed when
 //      older than 30 s (approach of Helli24 v68.12.2); the post-break wedge check skips hidden ticks and the
-//      position-jump check discounts the elapsed time (approach of xBandaku/TwitchAdSolutions 68.5.47 and 68.5.49).
+//      position-jump check discounts the elapsed time (approach of xBandaku/TwitchAdSolutions 68.5.47 and 68.5.49);
+//      a player left dead after a reload by the script (error screen in any language, or an empty video) gets an
+//      'error-recovery' reload that also works on a player that looks paused; right after a reload the single
+//      backup probe starts at the head of the order and an ad-laden commit is never pinned (xBandaku 68.5.44,
+//      rrro0orrr 68.5.48); page values written into the worker code are JSON strings; worker-crash reloads are
+//      limited to two per 5 minutes; the buffer monitor arms its next tick first; two master-playlist guards.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        '520a1e19182c62805ef678c62aad5a21140f4410a01c86f0549d2be6c6a22b53');
+        '7084f3e7b6013c76493d8f37b4d154588c78dea3ab6dc5db91757a8ea236a478');
     // No direct console call is left in the engine: everything is tagged.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     assert.ok(body.includes('${vaftLog.toString()}'));
@@ -421,6 +426,132 @@ test('hidden tab: no wedge recovery, no false position jump', () => {
     assert.match(legacySource, /const positionGain = position - playerBufferState\.position - \(playerBufferState\.positionSampledAt \? \(Date\.now\(\) - playerBufferState\.positionSampledAt\) \/ 1000 : 0\);/);
     assert.match(legacySource, /playerBufferState\.position > 0 && positionGain > 5 &&/);
     assert.match(legacySource, /playerBufferState\.positionSampledAt = Date\.now\(\);\/\/ MATTEO12SA\n\s*playerBufferState\.position = position;/);
+});
+
+// 38.0.6: a player left dead after a reload by the script is replaced, in any interface language.
+test('dead player: error screen or empty video after our reload gets an error-recovery reload, with limits', () => {
+    const block = legacySource.match(/\n    const PlayerErrorCodePattern = [\s\S]*?\n    \/\/ MATTEO12SA: late-start recovery/)?.[0];
+    assert.ok(block, 'dead-player block not found');
+    const make = () => {
+        const clock = { now: 1000000 };
+        const events = [];
+        const page = { gateText: null, path: '/somechannel', hidden: false, reported: true };
+        const playerBufferState = { lastReloadAt: 0, lastReloadPath: null, inAdBreak: false };
+        const context = vm.createContext({
+            Date: { now: () => clock.now }, Infinity,
+            document: {
+                pictureInPictureElement: null,
+                querySelector: sel => (sel === '[data-a-target="player-overlay-content-gate"]' && page.gateText !== null ? { textContent: page.gateText } : null)
+            },
+            location: { get pathname() { return page.path; } },
+            playerBufferState,
+            isPageHidden: () => page.hidden,
+            get pageReportedVisible() { return page.reported; },
+            vaftLog: (text, level) => { if (level) events.push(level + ': ' + text); },
+            doTwitchPlayerTask: (...args) => events.push('reload ' + args.join(','))
+        });
+        vm.runInContext(block.replace(/\n    \/\/ MATTEO12SA: late-start recovery$/, ''), context);
+        const video = { isConnected: true, ended: false, readyState: 4, buffered: { length: 1 } };
+        const check = (isLive = true) => context.checkDeadPlayer({ getHTMLVideoElement: () => video }, isLive);
+        const ourReload = () => { playerBufferState.lastReloadAt = clock.now; playerBufferState.lastReloadPath = page.path; };
+        const reloads = () => events.filter(e => e.startsWith('reload '));
+        return { clock, events, page, playerBufferState, video, check, ourReload, reloads };
+    };
+
+    // French screen seen on Twitch on 28 Nov 2026, and the English one: replaced after 2 s, not before.
+    for (const text of ['Une erreur réseau est survenue. Veuillez réessayer. (Erreur 2000)Cliquez ici pour recharger le lecteur',
+        'This video is either unavailable or not supported in this browser. (Error #4000)']) {
+        const t = make(); t.ourReload(); t.clock.now += 1000; t.page.gateText = text;
+        t.check(); t.clock.now += 1500; t.check();
+        assert.deepEqual(t.reloads(), []);
+        t.clock.now += 600; t.check();
+        assert.deepEqual(t.reloads(), ['reload false,true,error-recovery']);
+        assert.ok(t.events.some(e => /^warn: Le lecteur est bloqué \(erreur [24]000\)/.test(e)));
+    }
+
+    // Other overlays (subscriber-only gate), a VOD, or an error unrelated to the script: nothing.
+    const gate = make(); gate.ourReload(); gate.page.gateText = 'Cette vidéo est réservée aux abonnés. Abonnez-vous pour la regarder.';
+    gate.check(); gate.clock.now += 5000; gate.check();
+    const vod = make(); vod.ourReload(); vod.page.gateText = '(Erreur 2000)'; vod.check(false); vod.clock.now += 5000; vod.check(false);
+    const unrelated = make(); unrelated.page.gateText = '(Erreur 2000)'; unrelated.check(); unrelated.clock.now += 5000; unrelated.check();
+    const otherPage = make(); otherPage.ourReload(); otherPage.page.path = '/otherchannel'; otherPage.page.gateText = '(Erreur 2000)';
+    otherPage.check(); otherPage.clock.now += 5000; otherPage.check();
+    for (const t of [gate, vod, unrelated, otherPage]) assert.deepEqual(t.reloads(), []);
+    // During an ad break the error screen is acted on even without a reload of ours.
+    const inBreak = make(); inBreak.playerBufferState.inAdBreak = true; inBreak.page.gateText = '(Error #4000)';
+    inBreak.check(); inBreak.clock.now += 2100; inBreak.check();
+    assert.equal(inBreak.reloads().length, 1);
+
+    // Empty video after our reload: only once it has been empty 8 s and the reload is 15 s old.
+    const empty = make(); empty.ourReload(); empty.video.readyState = 0; empty.video.buffered = { length: 0 };
+    for (let s = 0; s < 14; s++) { empty.clock.now += 1000; empty.check(); }
+    assert.deepEqual(empty.reloads(), []);
+    empty.clock.now += 1500; empty.check();
+    assert.deepEqual(empty.reloads(), ['reload false,true,error-recovery']);
+    // A loading video (data on the way) is not dead, and nor is an idle player in a hidden tab when Twitch sees it hidden.
+    const loading = make(); loading.ourReload(); loading.video.readyState = 1; loading.video.buffered = { length: 0 };
+    const idle = make(); idle.ourReload(); idle.video.readyState = 0; idle.video.buffered = { length: 0 }; idle.page.hidden = true; idle.page.reported = false;
+    for (const t of [loading, idle]) { for (let s = 0; s < 30; s++) { t.clock.now += 1000; t.check(); } assert.deepEqual(t.reloads(), []); }
+
+    // Limits: 15 s between attempts, two per 10 minutes, then one line, then a new allowance after 10 minutes.
+    const stuck = make(); stuck.page.gateText = '(Erreur 2000)';
+    const tick = seconds => { for (let s = 0; s < seconds; s++) { stuck.clock.now += 1000; stuck.ourReload(); stuck.check(); } };
+    stuck.ourReload(); tick(60);
+    assert.equal(stuck.reloads().length, 2);
+    assert.equal(stuck.events.filter(e => /recharge la page \(F5\)/.test(e)).length, 1);
+    stuck.clock.now += 10 * 60 * 1000; tick(5);
+    assert.equal(stuck.reloads().length, 3);
+});
+
+// 38.0.6: smaller fixes found by comparing with xBandaku, rrro0orrr and Helli24.
+test('reload handling: error-recovery replaces a paused player, post-reload backup probe, crash and monitor limits', () => {
+    // A player stopped by an error looks paused: only 'error-recovery' goes past that check.
+    assert.ok(legacySource.includes("if (wasPaused && !(isReload && reloadKind === 'error-recovery')) {"));
+    assert.ok(legacySource.includes("if (isReload && reloadKind !== 'worker-recovery' && reloadKind !== 'error-recovery') {"));
+    assert.match(legacySource, /const hardReload = \(reloadKind === 'early' \|\| reloadKind === 'worker-recovery' \|\| reloadKind === 'error-recovery'\) && !iosSoftReload;/);
+    assert.match(legacySource, /const refreshToken = reloadKind === 'early' \|\| reloadKind === 'worker-recovery' \|\| reloadKind === 'error-recovery';/);
+    assert.match(legacySource, /playerBufferState\.lastReloadAt = Date\.now\(\);\n\s*playerBufferState\.lastReloadPath = location\.pathname;/);
+    assert.equal(legacySource.split('checkDeadPlayer(playerAndState.player,').length, 2);
+
+    // Right after a reload, the single probe starts at the head of the order, never at a fixed index.
+    assert.doesNotMatch(legacySource, /PlayerReloadMinimalRequestsPlayerIndex\s*=|startIndex = PlayerReloadMinimalRequestsPlayerIndex/);
+    assert.match(legacySource, /const startIndex = 0;/);
+    assert.match(legacySource, /if \(isDoingMinimalRequests && streamInfo\.ActiveBackupPlayerType\) \{/);
+    // A backup committed with ads is never pinned and does not reset the fast-autoplay state.
+    assert.match(legacySource, /const committedHasAds = hasAdTags\(backupM3u8\);/);
+    assert.match(legacySource, /if \(!committedHasAds && \(\(PinBackupPlayerType && backupPlayerType !== 'autoplay'\) \|\| sourceQualityTypes\.includes\(backupPlayerType\)\)\) \{/);
+    assert.match(legacySource, /else if \(FastAutoplayFirstTry && backupPlayerType !== 'autoplay' && !committedHasAds\) \{/);
+
+    // Worker crashes: at most two reloads per 5 minutes across workers.
+    assert.match(legacySource, /if \(workerCrashReloads\.length >= 2\) \{/);
+    assert.match(legacySource, /workerCrashReloads\.push\(crashNow\);/);
+    // The buffer monitor arms a fallback tick before doing anything that could throw.
+    assert.match(legacySource, /function monitorPlayerBuffering\(\) \{\n(\s*\/\/.*\n)+\s*clearTimeout\(monitorPlayerBuffering\.timer\);\n\s*monitorPlayerBuffering\.timer = setTimeout\(monitorPlayerBuffering, PlayerBufferingDelay \* 3\);/);
+    // Master playlist: no fetch of undefined, no split of a missing RESOLUTION.
+    assert.match(legacySource, /cachedVariantUrl && \(await realFetch\(cachedVariantUrl\)\)\.status !== 200/);
+    assert.match(legacySource, /\(lineFamily === 'hevc' \|\| lineFamily === 'av1'\) && typeof resSettings\['RESOLUTION'\] === 'string'/);
+});
+
+// 38.0.6: values pasted into the worker code are escaped, so a quote or a line break cannot break it.
+test('worker code: page values are written as JSON strings', () => {
+    const lines = legacySource.match(/\n\s*ForceAccessTokenPlayerType = \$\{[\s\S]*?ClientSession = \$\{[^\n]*\n/)?.[0];
+    assert.ok(lines, 'worker assignments not found');
+    assert.doesNotMatch(lines, /'\$\{ForceAccessTokenPlayerType\}'|"'" \+ /);
+    const render = values => vm.runInContext('`' + lines + '`', vm.createContext({ JSON, ...values }));
+    const tricky = "it's \"quoted\"\\ and\nbroken ";
+    const code = render({ ForceAccessTokenPlayerType: tricky, GQLDeviceID: tricky, AuthorizationHeader: 'OAuth ' + tricky,
+        ClientIntegrityHeader: tricky, ClientVersion: tricky, ClientSession: tricky });
+    const out = vm.createContext({});
+    vm.runInContext(code, out);
+    assert.equal(out.ForceAccessTokenPlayerType, tricky);
+    assert.equal(out.AuthorizationHeader, 'OAuth ' + tricky);
+    // Missing values keep their old meaning: null, and undefined for the authorization.
+    const empty = vm.createContext({});
+    vm.runInContext(render({ ForceAccessTokenPlayerType: 'popout', GQLDeviceID: null, AuthorizationHeader: undefined,
+        ClientIntegrityHeader: null, ClientVersion: null, ClientSession: null }), empty);
+    assert.equal(empty.ForceAccessTokenPlayerType, 'popout');
+    assert.equal(empty.GQLDeviceID, null);
+    assert.equal(empty.AuthorizationHeader, undefined);
 });
 
 // 37.0.8: shapes observed on Twitch on 12 November 2026 that 37.0.7 let through.

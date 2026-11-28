@@ -126,7 +126,6 @@
         scope.EarlyReloadPollThreshold = 3;// Number of consecutive all-stripped polls before triggering early reload (each poll ~2s, so 3 = ~6s, 5 = ~10s, 10 = ~20s; 0 = disable). Lowered from 5 to 3 to match the testing variant — field reports indicate faster early-reload recovers heavier SSAI breaks more cleanly. Override via localStorage twitchAdSolutions_earlyReloadPollThreshold.
         scope.PinBackupPlayerType = true;// Remember which backup player type worked and try it first on next ad break
         scope.PlayerReloadMinimalRequestsTime = 1500;
-        scope.PlayerReloadMinimalRequestsPlayerIndex = 2;//autoplay
         scope.HasTriggeredPlayerReload = false;
         scope.StreamInfos = Object.create(null);
         scope.StreamInfosByUrl = Object.create(null);
@@ -280,6 +279,7 @@
             return false;
         }
     }
+    let pageReportedVisible = false;
     function keepPageVisibleForTwitch() {
         try {
             if (localStorage.getItem('matteo12sa_backgroundQuality') === 'false') {
@@ -291,6 +291,7 @@
         for (const name of Object.keys(visible)) {
             try {
                 Object.defineProperty(document, name, { configurable: true, enumerable: true, get: () => visible[name] });
+                if (name === 'hidden') pageReportedVisible = true;
             } catch {}
         }
     }
@@ -298,6 +299,7 @@
     let localStorageHookFailed = false;
     const twitchWorkers = [];
     const hookedTwitchWorkers = new WeakSet();// MATTEO12SA: workers created through the hook, see checkUnhookedPlayerWorker
+    const workerCrashReloads = [];// MATTEO12SA: times of the reloads after a worker crash, at most two per 5 minutes
     let cachedRootNode = null;// Cached #root DOM element (never changes in React SPAs)
     let cachedPlayerRootDiv = null;// Cached .video-player element
     // One-shot flags for overlay-hide logs. Twitch's React tree re-mounts SDA
@@ -443,12 +445,12 @@
                     FastAutoplayFirstTry = ${FastAutoplayFirstTry};
                     BackupSwapFirst = ${BackupSwapFirst};
                     SoftReloadNoStrip = ${SoftReloadNoStrip};
-                    ForceAccessTokenPlayerType = '${ForceAccessTokenPlayerType}';
-                    GQLDeviceID = ${GQLDeviceID ? "'" + GQLDeviceID + "'" : null};
-                    AuthorizationHeader = ${AuthorizationHeader ? "'" + AuthorizationHeader + "'" : undefined};
-                    ClientIntegrityHeader = ${ClientIntegrityHeader ? "'" + ClientIntegrityHeader + "'" : null};
-                    ClientVersion = ${ClientVersion ? "'" + ClientVersion + "'" : null};
-                    ClientSession = ${ClientSession ? "'" + ClientSession + "'" : null};
+                    ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
+                    GQLDeviceID = ${GQLDeviceID ? JSON.stringify(GQLDeviceID) : null};
+                    AuthorizationHeader = ${AuthorizationHeader ? JSON.stringify(AuthorizationHeader) : undefined};
+                    ClientIntegrityHeader = ${ClientIntegrityHeader ? JSON.stringify(ClientIntegrityHeader) : null};
+                    ClientVersion = ${ClientVersion ? JSON.stringify(ClientVersion) : null};
+                    ClientSession = ${ClientSession ? JSON.stringify(ClientSession) : null};// MATTEO12SA: JSON.stringify, so a quote, backslash or line break in a value cannot break the worker code (rrro0orrr 68.5.48)
                     self.addEventListener('message', function(e) {
                         if (e.data.key == 'UpdateClientVersion') {
                             ClientVersion = e.data.value;
@@ -585,6 +587,18 @@
                 this.addEventListener('error', (e) => {
                     if (crashed) return;
                     crashed = true;
+                    // MATTEO12SA: the flag above is per worker, and each reload builds a new one, so a worker failing on every
+                    // start reloaded the player without end. At most two crash reloads per 5 minutes (rrro0orrr 68.5.48).
+                    const crashNow = Date.now();
+                    while (workerCrashReloads.length > 0 && crashNow - workerCrashReloads[0] > 300000) workerCrashReloads.shift();
+                    if (workerCrashReloads.length >= 2) {
+                        if (crashNow - (workerCrashReloads.gaveUpAt || 0) > 300000) {
+                            workerCrashReloads.gaveUpAt = crashNow;
+                            vaftLog('Le lecteur vidéo plante à chaque démarrage : recharge la page (F5)', 'warn');
+                        }
+                        return;
+                    }
+                    workerCrashReloads.push(crashNow);
                     vaftLog('[AD DEBUG] IVS WASM worker crashed: ' + ((e && e.message) || 'unknown error') + ' — triggering hard reload to recover');
                     vaftLog('Le lecteur vidéo a planté, rechargement automatique', 'warn');
                     try { doTwitchPlayerTask(false, true, 'early'); } catch (err) {
@@ -663,7 +677,10 @@
                                 const encodingsM3u8 = await response.text();
                                 const serverTime = getServerTimeFromM3u8(encodingsM3u8);
                                 let streamInfo = StreamInfos[channelName];
-                                if (streamInfo != null && streamInfo.EncodingsM3U8 != null && (await realFetch(streamInfo.EncodingsM3U8.match(/^https:.*\.m3u8$/m)?.[0])).status !== 200) {
+                                // MATTEO12SA: only checked when the cached master has a variant URL to test; fetching undefined
+                                // rejected, and with it the player's master playlist request.
+                                const cachedVariantUrl = streamInfo?.EncodingsM3U8?.match(/^https:.*\.m3u8$/m)?.[0];
+                                if (streamInfo != null && streamInfo.EncodingsM3U8 != null && cachedVariantUrl && (await realFetch(cachedVariantUrl)).status !== 200) {
                                     // The cached encodings are dead (the stream probably restarted)
                                     streamInfo = null;
                                 }
@@ -734,7 +751,9 @@
                                                     const resSettings = parseAttributes(lines[i].substring(lines[i].indexOf(':') + 1));
                                                     const codecsKey = 'CODECS';
                                                     const lineFamily = videoCodecFamily(resSettings[codecsKey]);
-                                                    if (lineFamily === 'hevc' || lineFamily === 'av1') {
+                                                    // MATTEO12SA: RESOLUTION is optional; without it the line is kept as is instead of
+                                                    // throwing and failing the whole master playlist (xBandaku 68.5.30).
+                                                    if ((lineFamily === 'hevc' || lineFamily === 'av1') && typeof resSettings['RESOLUTION'] === 'string') {
                                                         const oldResolution = resSettings['RESOLUTION'];
                                                         const [targetWidth, targetHeight] = oldResolution.split('x').map(Number);
                                                         const targetArea = targetWidth * targetHeight;
@@ -1296,11 +1315,10 @@
             let backupPlayerType = null;
             let backupM3u8 = null;
             let fallbackM3u8 = null;
-            let startIndex = 0;
+            const startIndex = 0;// MATTEO12SA: was PlayerReloadMinimalRequestsPlayerIndex (2) right after a reload, see below
             let isDoingMinimalRequests = false;
             if (streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime) {
                 // When doing player reload there are a lot of requests which causes the backup stream to load in slow. Briefly prefer using a single version to prevent long delays
-                startIndex = PlayerReloadMinimalRequestsPlayerIndex;
                 isDoingMinimalRequests = true;
             }
             // Try pinned backup player type first if available
@@ -1376,6 +1394,17 @@
                         streamInfo.LoggedContamReorderThisBreak = true;
                         vaftLog('[AD DEBUG] Contamination-aware reorder — trying [' + clean.join(', ') + '] before known-contaminated [' + contam.join(', ') + ']');
                     }
+                }
+            }
+            // MATTEO12SA: right after a reload only one type is probed, and it is committed even with ads. Upstream started
+            // that probe at a fixed index 2 (once 'autoplay', now 'mobile_web') after the reorders above, so it skipped the
+            // pinned type and committed, then pinned, whatever sat third. The probe now starts at the head of the final
+            // order, with the type already serving this break first. Same fix as xBandaku 68.5.44 and rrro0orrr 68.5.48.
+            if (isDoingMinimalRequests && streamInfo.ActiveBackupPlayerType) {
+                const activeIndex = playerTypesToTry.indexOf(streamInfo.ActiveBackupPlayerType);
+                if (activeIndex > 0) {
+                    playerTypesToTry.splice(activeIndex, 1);
+                    playerTypesToTry.unshift(streamInfo.ActiveBackupPlayerType);
                 }
             }
             for (let playerTypeIndex = startIndex; !backupM3u8 && playerTypeIndex < playerTypesToTry.length; playerTypeIndex++) {
@@ -1543,6 +1572,9 @@
                 streamInfo.LastCommittedBackupPlayerType = backupPlayerType;
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
+                    // MATTEO12SA: a backup committed with ads (single probe after a reload, or last resort when every type
+                    // has ads) is never remembered as the good type and does not count as the channel recovering.
+                    const committedHasAds = hasAdTags(backupM3u8);
                     const sourceQualityTypes = ['embed', 'site', 'popout'];
                     // Never pin 'autoplay'. PreferLowQualityBackup keeps autoplay as the LAST
                     // entry in playerTypesToTry so the iteration-end last-resort branch can
@@ -1551,11 +1583,15 @@
                     // different ad-laden Source type at the new last position instead — user
                     // gets a Source-tier ad-marked backup (strip+recovery path engages,
                     // freezes likely) instead of the intended 360p clean autoplay backup.
-                    if ((PinBackupPlayerType && backupPlayerType !== 'autoplay') || sourceQualityTypes.includes(backupPlayerType)) {
+                    if (!committedHasAds && ((PinBackupPlayerType && backupPlayerType !== 'autoplay') || sourceQualityTypes.includes(backupPlayerType))) {
                         streamInfo.PinnedBackupPlayerType = backupPlayerType;
                     }
-                    vaftLog(`[AD DEBUG] Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType}) — backup found in ${Date.now() - backupSearchStart}ms${backupColdTokenFetches > 0 ? ` (cold cache: ${backupColdTokenFetches} token fetch${backupColdTokenFetches > 1 ? 'es' : ''})` : ' (warm cache)'}`);
-                    vaftLog(backupPlayerType === 'autoplay' ? 'Aucun flux propre en qualité source, passage en 360p' : 'Pub bloquée, flux de secours : ' + backupPlayerType, backupPlayerType === 'autoplay' ? 'warn' : 'ok');
+                    vaftLog(`[AD DEBUG] Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType}) — backup found in ${Date.now() - backupSearchStart}ms${backupColdTokenFetches > 0 ? ` (cold cache: ${backupColdTokenFetches} token fetch${backupColdTokenFetches > 1 ? 'es' : ''})` : ' (warm cache)'}${committedHasAds ? ' — this backup carries ads too, its ad segments are stripped' : ''}`);
+                    if (committedHasAds) {
+                        vaftLog('Aucun flux de secours sans pub pour l\'instant (' + backupPlayerType + ') : les segments de pub sont retirés', 'warn');
+                    } else {
+                        vaftLog(backupPlayerType === 'autoplay' ? 'Aucun flux propre en qualité source, passage en 360p' : 'Pub bloquée, flux de secours : ' + backupPlayerType, backupPlayerType === 'autoplay' ? 'warn' : 'ok');
+                    }
                     if (streamInfo.EscapeHatchFired) {
                         const qualityTier = backupPlayerType === 'autoplay' ? '360p' : 'Source';
                         vaftLog('[AD DEBUG] Post-escape backup: ' + backupPlayerType + ' (' + qualityTier + ') — recovered from sticky-path freeze');
@@ -1576,7 +1612,7 @@
                             // Full probe just ran — reset re-probe counter (we just tested Source-tier)
                             streamInfo.FastAutoplayConsecutive = 0;
                         }
-                    } else if (FastAutoplayFirstTry && backupPlayerType !== 'autoplay') {
+                    } else if (FastAutoplayFirstTry && backupPlayerType !== 'autoplay' && !committedHasAds) {
                         // Source-tier type committed cleanly — channel recovered. Reset the
                         // SSAI-uniform signal so next break does normal iteration. Also reset
                         // the re-probe counter since we just got a Source-tier win.
@@ -1921,8 +1957,64 @@
         loggedPauseIntent: false,
         weJustPaused: 0,
         inAdBreak: false,
-        vaftEverUnmuted: false
+        vaftEverUnmuted: false,
+        lastReloadPath: null// MATTEO12SA: page of the last reload done by the script, see checkDeadPlayer
     };
+    // MATTEO12SA: dead-player recovery. A reload by the script can leave the player dead: Twitch's error screen with
+    // its code ("(Erreur 2000)" in French, "(Error #4000)" in English, e.g. "No playable format" on 1440p HEVC), or a
+    // live video still empty (readyState 0, nothing buffered). Upstream dropped every reload request while the player
+    // looked paused, and a player stopped by an error looks paused, so nothing replaced it until the page was
+    // reloaded by hand (field logs: Helli24 v68.12.0, xBandaku 68.5.43). The player is replaced with a new instance and
+    // a new token ('error-recovery') when the error screen has been up for 2 s, or the video has stayed empty for 8 s
+    // and at least 15 s after the reload. Only after a reload by the script in the last 60 s on the same page (or,
+    // for the error screen, during an ad break): a problem unrelated to the script is left alone. Limits: 15 s
+    // between attempts, two per 10 minutes, then one line. The code is read from the text between parentheses, so
+    // the check does not depend on the language of the Twitch interface.
+    const PlayerErrorCodePattern = /\(\D{0,30}?([1-5]000)\)/;
+    const deadPlayerState = { since: 0, recoveries: [], gaveUpAt: 0 };
+    function findPlayerErrorCode() {
+        const gate = document.querySelector('[data-a-target="player-overlay-content-gate"]');
+        const match = gate ? PlayerErrorCodePattern.exec(gate.textContent || '') : null;
+        return match ? match[1] : null;
+    }
+    function checkDeadPlayer(player, isLive) {
+        try {
+            const now = Date.now();
+            const video = player?.getHTMLVideoElement?.();
+            const code = isLive ? findPlayerErrorCode() : null;
+            const empty = isLive && !!video && video.isConnected && !video.ended && video.readyState === 0 && video.buffered.length === 0;
+            const sinceReload = playerBufferState.lastReloadAt ? now - playerBufferState.lastReloadAt : Infinity;
+            const afterOurReload = sinceReload <= 60000 && playerBufferState.lastReloadPath === location.pathname;
+            // With the background-quality guard switched off, Twitch itself keeps a restarted player idle in a hidden tab.
+            const idleByTwitch = isPageHidden() && !pageReportedVisible;
+            const dead = (code && (afterOurReload || playerBufferState.inAdBreak)) || (empty && afterOurReload && !idleByTwitch);
+            if (!dead || document.pictureInPictureElement) {
+                deadPlayerState.since = 0;
+                return;
+            }
+            if (!deadPlayerState.since) deadPlayerState.since = now;
+            const deadFor = now - deadPlayerState.since;
+            if (code ? deadFor < 2000 : (deadFor < 8000 || sinceReload < 15000)) return;
+            const recoveries = deadPlayerState.recoveries;
+            while (recoveries.length > 0 && now - recoveries[0] > 600000) recoveries.shift();
+            if (recoveries.length > 0 && now - recoveries[recoveries.length - 1] < 15000) return;
+            const what = code ? 'erreur ' + code : 'lecteur vide';
+            if (recoveries.length >= 2) {
+                if (now - deadPlayerState.gaveUpAt >= 600000) {
+                    deadPlayerState.gaveUpAt = now;
+                    vaftLog('Le lecteur ne repart toujours pas (' + what + ') : recharge la page (F5)', 'warn');
+                }
+                return;
+            }
+            recoveries.push(now);
+            deadPlayerState.since = 0;
+            vaftLog('[AD DEBUG] Dead player (' + what + ', readyState=' + (video ? video.readyState : '?') + ', last reload ' + (sinceReload / 1000).toFixed(1) + 's ago, ad break: ' + (playerBufferState.inAdBreak ? 'yes' : 'no') + ') — replacing it [' + recoveries.length + '/2 in 10 min]');
+            vaftLog('Le lecteur est bloqué (' + what + ') : nouveau rechargement', 'warn');
+            doTwitchPlayerTask(false, true, 'error-recovery');
+        } catch (err) {
+            vaftLog('[AD DEBUG] Dead-player check failed: ' + err.message);
+        }
+    }
     // MATTEO12SA: late-start recovery, after Helli24/TwitchAdSolutions v68.6.0 and v68.9.0.
     // A userscript manager does not guarantee document-start. When Twitch created its player worker before the
     // hook replaced window.Worker, that worker never runs hookWorkerFetch: no ad is detected on the whole page.
@@ -1985,6 +2077,10 @@
     }
     // Poll the player state to detect and fix buffering caused by ad stream switching
     function monitorPlayerBuffering() {
+        // MATTEO12SA: arm a fallback tick first, so an exception anywhere below cannot end the monitor for the rest of the
+        // page; the normal tick scheduled at the end replaces it (Helli24 v68.12.1 schedules the successor first too).
+        clearTimeout(monitorPlayerBuffering.timer);
+        monitorPlayerBuffering.timer = setTimeout(monitorPlayerBuffering, PlayerBufferingDelay * 3);
         // Fresh player lookup every tick (avoids stale ref when Twitch restarts its own player)
         playerForMonitoringBuffering = null;
         {
@@ -1995,6 +2091,7 @@
                     state: playerAndState.state
                 };
                 checkUnhookedPlayerWorker(playerAndState.player, playerAndState.state.props?.content?.type === 'live');// MATTEO12SA
+                checkDeadPlayer(playerAndState.player, playerAndState.state.props?.content?.type === 'live');// MATTEO12SA
                 const video = playerAndState.player.getHTMLVideoElement?.();
                 if (video && !video.__tasIntentHooked) {
                     video.__tasIntentHooked = true;
@@ -2558,7 +2655,8 @@
             return;
         }
         const wasPaused = player.isPaused() || player.core?.paused;
-        if (wasPaused) {
+        // MATTEO12SA: a player stopped by an error looks paused; 'error-recovery' exists to replace exactly that one.
+        if (wasPaused && !(isReload && reloadKind === 'error-recovery')) {
             // User deliberately paused — respect their intent, don't auto-resume
             if (playerBufferState.userPauseIntent) {
                 if (!playerBufferState.loggedPauseIntent) {
@@ -2591,7 +2689,7 @@
             vaftLog('[AD DEBUG] Downgraded reload to pause/play to preserve PiP');
             return;
         }
-        if (isReload && reloadKind !== 'worker-recovery') {// MATTEO12SA: a recovery reload is wanted even when playback looks fine
+        if (isReload && reloadKind !== 'worker-recovery' && reloadKind !== 'error-recovery') {// MATTEO12SA: a recovery reload is wanted even when playback looks fine
             // Skip reload if the player is already healthy — avoids disrupting smooth playback.
             // But if we're way behind live edge (e.g. after a long ad break), proceed with reload to reset latency.
             const video = player.getHTMLVideoElement?.();
@@ -2649,6 +2747,7 @@
                 }
             } catch {}
             playerBufferState.lastReloadAt = Date.now();
+            playerBufferState.lastReloadPath = location.pathname;// MATTEO12SA
             playerBufferState.adStallStartAt = 0;// clear stale stall timer so post-reload readyState=0 isn't attributed to pre-reload stall
             playerBufferState.userPauseIntent = false;
             playerBufferState.loggedPauseIntent = false;
@@ -2656,14 +2755,14 @@
             // Hard reload for 'early' (mid-break escape — fresh session gets new ad-decision bucket).
             // Soft reload for 'post-ad' (smooth transition, no black screen teardown).
             // Apple touch devices: force soft — a new media instance needs a user tap to resume (black-screen + play icon).
-            const hardReload = (reloadKind === 'early' || reloadKind === 'worker-recovery') && !iosSoftReload;// MATTEO12SA: recovery needs a new worker
+            const hardReload = (reloadKind === 'early' || reloadKind === 'worker-recovery' || reloadKind === 'error-recovery') && !iosSoftReload;// MATTEO12SA: recovery needs a new instance
             // Decoupled from hardReload on purpose. The iOS downgrade below exists to keep the
             // media element user-gesture-blessed, which only requires skipping the new media
             // instance — not the token refresh. An 'early' reload after an autoplay commit
             // depends on refreshAccessToken to leave the autoplay-scoped 360p variant ladder;
             // without it an iOS user stays pinned at 360p, since 'early' is always downgraded
             // here and 'post-ad' is soft by definition, so nothing refreshes the token again.
-            const refreshToken = reloadKind === 'early' || reloadKind === 'worker-recovery';
+            const refreshToken = reloadKind === 'early' || reloadKind === 'worker-recovery' || reloadKind === 'error-recovery';
             if (reloadKind === 'early' && iosSoftReload) {
                 vaftLog('[AD DEBUG] iOS/iPadOS: downgrading hard reload to soft — keeps media element user-gesture-blessed (avoids black-screen + play-icon stall); access-token refresh is retained, so Source quality can still be restored. Opt-out: twitchAdSolutions_iosSoftReload=false');
             }

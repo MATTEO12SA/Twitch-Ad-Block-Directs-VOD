@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAD VAFT MATTEO12SA
 // @namespace    https://github.com/MATTEO12SA/twitch-vaft-violentmonkey
-// @version      38.0.5
+// @version      38.0.6
 // @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions) et filtre les pré-rolls et mid-rolls VOD VAST pris en charge.
 // @updateURL    https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
@@ -51,7 +51,7 @@
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 93;// Used to prevent conflicts with outdated versions of the scripts
-    const MATTEO12SA_VERSION = '38.0.5';// MATTEO12SA: shown in the console; a test keeps it equal to @version
+    const MATTEO12SA_VERSION = '38.0.6';// MATTEO12SA: shown in the console; a test keeps it equal to @version
     vaftLog('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (window.top === window.self) vaftLog('Twitch Ad Block ' + MATTEO12SA_VERSION + ' chargé', 'info');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -149,6 +149,7 @@
         scope.AdSegmentCache = new Map();
         scope.AllSegmentsAreAdSegments = false;
         scope.StreamInfoMaxAgeMs = 30 * 60 * 1000;
+        scope.RecoverySegmentsMaxAgeMs = 30 * 1000;// MATTEO12SA: older recovery segments are not replayed, see stripAdSegments
     }
     function pruneStreamInfos() {
         const now = Date.now();
@@ -207,6 +208,7 @@
             NumStrippedAdSegments: 0,
             RecoverySegments: [],
             RecoveryStartSeq: undefined,// LOAD-BEARING: explicitly checked with `!== undefined`
+            RecoverySegmentsAt: 0,// MATTEO12SA: when RecoverySegments was last filled
             FreezeStartedAt: 0,
             ConsecutiveAllStrippedPolls: 0,
             TotalAllStrippedPolls: 0,
@@ -263,6 +265,34 @@
             + (inBreak ? ' during a detected break' : ' with NO break detected — vaft never saw this ad')
             + ' | this type so far: ' + c.noBreak + ' unseen, ' + c.inBreak + ' during breaks'
             + (n === 1 ? ' (client-side insertion, not blockable via m3u8)' : ''));
+    }
+    // MATTEO12SA: Twitch lowers the quality of a stream whose tab is hidden (measured on 28 Nov 2026: 720p to 360p
+    // about 60 s after the switch, back up on return). The page is therefore reported visible to Twitch, as the
+    // original vaft and the 37.x versions of this script did, but no visibilitychange event is swallowed any more.
+    // The engine keeps reading the real state through isPageHidden(). Opt-out: localStorage
+    // 'matteo12sa_backgroundQuality' = 'false' (for an extension that must see the real state, e.g. BetterTTV
+    // "Mute Invisible Player").
+    const realDocumentHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden')?.get;
+    function isPageHidden() {
+        try {
+            return (realDocumentHidden ? realDocumentHidden.call(document) : document.hidden) === true;
+        } catch {
+            return false;
+        }
+    }
+    function keepPageVisibleForTwitch() {
+        try {
+            if (localStorage.getItem('matteo12sa_backgroundQuality') === 'false') {
+                vaftLog('[AD DEBUG] Background quality guard disabled via localStorage — Twitch sees the real tab visibility');
+                return;
+            }
+        } catch {}
+        const visible = { hidden: false, webkitHidden: false, visibilityState: 'visible', webkitVisibilityState: 'visible' };
+        for (const name of Object.keys(visible)) {
+            try {
+                Object.defineProperty(document, name, { configurable: true, enumerable: true, get: () => visible[name] });
+            } catch {}
+        }
     }
     let isActivelyStrippingAds = false;
     let localStorageHookFailed = false;
@@ -906,6 +936,7 @@
         // so the player accepts injected recovery segments as the correct position in the stream)
         if (liveSegments.length > 0) {
             streamInfo.RecoverySegments = liveSegments.slice(-6);
+            streamInfo.RecoverySegmentsAt = Date.now();// MATTEO12SA
             const seq = parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1]);
             if (!isNaN(seq)) {
                 streamInfo.RecoveryStartSeq = seq + Math.max(0, liveSegments.length - streamInfo.RecoverySegments.length);
@@ -933,6 +964,15 @@
                 return streamInfo.LastCleanNativeM3U8;
             }
             // Fallback: per-segment recovery cache (existing behavior)
+            // MATTEO12SA: never replay old segments. Upstream kept the cache across breaks, so a break with no clean
+            // source could replay segments cached hours earlier: the CDN refuses them (403) and the player stops with
+            // Error #2000. Same approach as Helli24/TwitchAdSolutions v68.12.2 (cache emptied at break end, 30 s limit).
+            const recoveryAgeMs = Date.now() - (streamInfo.RecoverySegmentsAt || 0);
+            if (streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0 && recoveryAgeMs > RecoverySegmentsMaxAgeMs) {
+                vaftLog('[AD DEBUG] Recovery segments are ' + Math.round(recoveryAgeMs / 1000) + 's old — not replaying them');
+                streamInfo.RecoverySegments = [];
+                streamInfo.RecoveryStartSeq = undefined;
+            }
             if (streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {
                 vaftLog('[AD DEBUG] All segments stripped — restoring ' + streamInfo.RecoverySegments.length + ' recovery segments');
                 if (streamInfo.RecoveryStartSeq !== undefined) {
@@ -1665,6 +1705,9 @@
                 streamInfo.HasLoggedUnknownSignifiers = false;
                 streamInfo.LoggedFastAutoplayThisBreak = false;
                 streamInfo.LoggedFastAutoplayReprobeThisBreak = false;
+                streamInfo.RecoverySegments = [];// MATTEO12SA: a later break must not replay this break's segments
+                streamInfo.RecoveryStartSeq = undefined;
+                streamInfo.RecoverySegmentsAt = 0;
                 // CSAI-only ad break: no segments were stripped — skip reload entirely.
                 if (!hadStrippedSegments) {
                     vaftLog('[AD DEBUG] CSAI-only ad break (stripped 0) — clearing backup without player action');
@@ -1913,7 +1956,7 @@
             // Live only: on a VOD the ad filter does not go through the worker, and a reload would move the playhead.
             if (!isLive || !worker || typeof worker.postMessage !== 'function' || hookedTwitchWorkers.has(worker) ||
                 !video || !video.isConnected || video.readyState < 1 || video.paused || video.ended ||
-                document.hidden || document.pictureInPictureElement || playerBufferState.userPauseIntent) {
+                isPageHidden() || document.pictureInPictureElement || playerBufferState.userPauseIntent) {
                 unhookedWorkerState.worker = null;
                 unhookedWorkerState.firstSeenAt = 0;
                 return;
@@ -2106,11 +2149,16 @@
                         // operates on currentTime which is already at live edge. Rate-limit collapses the spam to a
                         // single drift attempt per 30s window, leaving real-drift paths (buffer-gap seek, post-reload)
                         // unaffected since they call startDriftCorrection() directly without going through this detector.
-                        if (playerBufferState.position > 0 && position - playerBufferState.position > 5 && !playerBufferState.inAdBreak && (!playerBufferState.lastBackupSwitchAt || Date.now() - playerBufferState.lastBackupSwitchAt >= 10000) && (!playerBufferState.lastDriftStartedAt || Date.now() - playerBufferState.lastDriftStartedAt >= 30000)) {
-                            vaftLog('[AD DEBUG] Position jumped ' + (position - playerBufferState.position).toFixed(1) + 's — starting drift correction');
+                        // MATTEO12SA: the time elapsed since the previous sample is not a jump. A hidden tab runs this
+                        // monitor up to once a minute, and a minute of normal playback used to start the 1.1x catch-up
+                        // (same fix as xBandaku/TwitchAdSolutions 68.5.47).
+                        const positionGain = position - playerBufferState.position - (playerBufferState.positionSampledAt ? (Date.now() - playerBufferState.positionSampledAt) / 1000 : 0);
+                        if (playerBufferState.position > 0 && positionGain > 5 && !playerBufferState.inAdBreak && (!playerBufferState.lastBackupSwitchAt || Date.now() - playerBufferState.lastBackupSwitchAt >= 10000) && (!playerBufferState.lastDriftStartedAt || Date.now() - playerBufferState.lastDriftStartedAt >= 30000)) {
+                            vaftLog('[AD DEBUG] Position jumped ' + positionGain.toFixed(1) + 's — starting drift correction');
                             startDriftCorrection(player.getHTMLVideoElement?.());
                             playerBufferState.lastDriftStartedAt = Date.now();
                         }
+                        playerBufferState.positionSampledAt = Date.now();// MATTEO12SA
                         playerBufferState.position = position;
                         playerBufferState.videoCurrentTime = videoCurrentTime;
                         playerBufferState.bufferedPosition = bufferedPosition;
@@ -2146,7 +2194,16 @@
             if (!DisablePostBreakWedge && !wedgeInAd && (playerBufferState.wedgeEvalsRemaining || 0) > 0
                 && !playerBufferState.userPauseIntent && playerForMonitoringBuffering
                 && playerForMonitoringBuffering.state?.props?.content?.type === 'live') {
-                try {
+                // MATTEO12SA: Chromium stops decoding the video of a hidden tab (outside picture-in-picture) while
+                // the sound and currentTime go on, which looks exactly like a wedge: a stream playing fine in the
+                // background got a pause/play and then a hard reload, and stayed stopped until the tab was shown.
+                // Hidden ticks are skipped and the frame baseline is dropped, so the first visible tick does not
+                // compare frames across the hidden span; the watch window is not used up meanwhile.
+                // Same fix as xBandaku/TwitchAdSolutions 68.5.49 (issue 74, seen live on Chrome).
+                if (isPageHidden() && !document.pictureInPictureElement) {
+                    playerBufferState.wedgeLastTime = -1;
+                    playerBufferState.wedgeLastFrames = -1;
+                } else try {
                     const wv = playerForMonitoringBuffering.player?.getHTMLVideoElement?.();
                     // Only evaluable when the element is actively presenting: playing, has a video track,
                     // decoded metadata, and exposes the playback-quality API. Otherwise wait (don't burn budget).
@@ -2260,7 +2317,7 @@
         if (typeof document !== 'undefined' && !monitorPlayerBuffering.visibilityHooked) {
             monitorPlayerBuffering.visibilityHooked = true;
             document.addEventListener('visibilitychange', () => {
-                if (!document.hidden && !monitorPlayerBuffering.pendingTick) {
+                if (!isPageHidden() && !monitorPlayerBuffering.pendingTick) {
                     monitorPlayerBuffering.pendingTick = true;
                     setTimeout(() => { monitorPlayerBuffering.pendingTick = false; monitorPlayerBuffering(); }, 100);
                 }
@@ -2277,7 +2334,7 @@
         // already slowed by browser timer clamping; the 3x backoff compounds the "stuck loading until refocus"
         // stall some users hit when a break starts on a backgrounded tab (issue #129). Workaround, not a full fix:
         // background media deprioritization is browser-level. Negligible cost — only polls faster while hidden + in-break.
-        const shouldThrottle = typeof document !== 'undefined' && document.hidden && !document.pictureInPictureElement && !playerBufferState.inAdBreak;
+        const shouldThrottle = typeof document !== 'undefined' && isPageHidden() && !document.pictureInPictureElement && !playerBufferState.inAdBreak;
         const nextDelay = shouldThrottle ? PlayerBufferingDelay * 3 : PlayerBufferingDelay;
         // MATTEO12SA: keep a single polling chain. Upstream starts one more chain on every tab return (the forced tick above), so the checks pile up during a session.
         clearTimeout(monitorPlayerBuffering.timer);
@@ -2896,11 +2953,13 @@
         // visibility (e.g. BetterTTV "Mute Invisible Player"). Resume-on-focus alone is
         // enough to keep playback alive across hidden→visible transitions during ads.
         // Sync'd with TTV-AB v6.5.0.
+        // MATTEO12SA: since 38.0.6 the page is reported visible to Twitch again (keepPageVisibleForTwitch), without
+        // swallowing any event; this handler and the rest of the engine read the real state through isPageHidden().
         let wasVideoPlaying = true;
         const visibilityChange = () => {
             const video = getPlayerVideoElement();// MATTEO12SA: the player's own video
             if (!video) return;
-            if (document.hidden) {
+            if (isPageHidden()) {
                 wasVideoPlaying = !video.paused && !video.ended;
                 return;
             }
@@ -3017,6 +3076,7 @@
         }
     } catch {}
     vaftLog('[AD DEBUG] Config: ReloadPlayerAfterAd = ' + ReloadPlayerAfterAd + ', ForceAccessTokenPlayerType = ' + ForceAccessTokenPlayerType + ', PinBackupPlayerType = ' + PinBackupPlayerType);
+    keepPageVisibleForTwitch();// MATTEO12SA
     hookWindowWorker();
     hookFetch();
     // Hook XHR to detect CSAI ad requests that bypass fetch

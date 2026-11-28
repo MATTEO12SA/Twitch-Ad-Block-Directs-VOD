@@ -1,5 +1,18 @@
 # Validation et contribution
 
+## Version 38.0.6 — 28 novembre 2026
+
+- Base : 38.0.5 (commit `28491b4`). Ajouts : `isPageHidden`, `keepPageVisibleForTwitch` (propriétés `hidden`, `webkitHidden`, `visibilityState`, `webkitVisibilityState` du document toujours « visibles » pour Twitch, aucun événement bloqué), `RecoverySegmentsAt` et `RecoverySegmentsMaxAgeMs` (30 s), vidage de la réserve en fin de coupure, contrôle d'image figée suspendu dans un onglet caché, temps écoulé déduit du saut de position.
+- Corps du moteur : SHA-256 `c1ef10a815c3874f46be1b18a45e2536ee8ed66f5be8ffb772f2046da4b91d2a`.
+- Trois nouveaux tests, qui échouent tous sur la 38.0.5 : visibilité (Twitch voit une page visible, le moteur voit le véritable état, option de retour arrière, aucune lecture directe de `document.hidden` dans le moteur) ; réserve de segments (rejouée si elle a 10 s, pas si elle a 31 s, vidée en fin de coupure) ; onglet caché (contrôle d'image figée suspendu, saut de position corrigé du temps écoulé).
+- **94 tests Node réussis** et **128 scénarios natifs réussis**.
+- Essais réels sur Twitch, onglet caché simulé (outil qui remplace `hidden` / `visibilityState` du document avant tout script, puis envoie `visibilitychange`) :
+  - sans pub, 3 minutes en arrière-plan : 38.0.5 passe de 720p à 360p au bout d'environ 60 s ; 38.0.6 reste en 720p ;
+  - pub simulée pendant que l'onglet est caché : 38.0.5 bloque la pub, mais après le rechargement de fin de pub le lecteur reste arrêté (0p, `readyState` 0) pendant 80 s, jusqu'au retour sur l'onglet, puis repart en 360p (« 360p30 » enregistré comme qualité choisie) ; 38.0.6 bloque la pub, recharge le lecteur et continue en 720p dans l'onglet caché ;
+  - les appels `pause()` tracés pendant ce dernier essai ne viennent que du lecteur de Twitch, pendant son rechargement.
+- Onglet visible, sans changement par rapport à la 38.0.5 : direct avec coupure simulée (pub bloquée, rechargement, lecture continue), deux VOD avec une vraie demande de pré-roll remplacée.
+- Non couvert : un onglet réellement caché dans Edge (le navigateur de test sans fenêtre ne cache jamais un onglet), donc l'arrêt du décodage de l'image en arrière-plan ; TwitchNoSub n'a pas été relancé, les modifications ne touchent pas au branchement sur le Worker.
+
 ## Version 38.0.5 — 13 novembre 2026
 
 - Base : 38.0.4 (commit `6a1ac69`). Ajout : `hookedTwitchWorkers`, `checkUnhookedPlayerWorker`, `tryUnhookedPageReload`, et le type de rechargement `worker-recovery` (remplace aussi un lecteur sain, nouvelle instance et nouveau jeton).

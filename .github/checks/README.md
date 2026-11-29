@@ -159,12 +159,13 @@ npm run test:browser
 
 Sous Windows, la suite utilise Chrome et Edge s'ils sont présents aux emplacements standards. Sinon, elle utilise le Chromium fourni par Playwright, à installer avec `npx playwright install chromium`. Un navigateur précis peut être choisi avec la variable d'environnement `VAFT_TEST_EXECUTABLE`. `VAFT_TEST_NODE_MODULES` permet d'utiliser une installation existante de Playwright.
 
-La sortie Node compte aussi les tests parents. Avec Chrome et Edge et les deux placements, **116 tests** correspondent à **112 scénarios et 4 groupes**.
+La sortie Node compte aussi les tests parents. Avec Chrome et Edge et les deux placements, **136 tests** correspondent à **132 scénarios et 4 groupes** (38.0.8).
 
 ## Ce qui est testé
 
 - Ciblage de la requête XHR GET VAST 3 de pré-roll ou mid-roll pour la VOD actuellement affichée.
-- Passage inchangé des directs, autres placements, bannières, requêtes `fetch /ads`, autres domaines, autres formats et données ambiguës ou invalides.
+- Passage inchangé des directs, autres placements, bannières, requêtes `fetch /ads` autres que la pub à la pause, autres domaines, autres formats et données ambiguës ou invalides.
+- Depuis la 38.0.8 : réponse 204 vide, sans requête, à la demande `fetch GET edge.ads.twitch.tv/ads` de format `PAUSE_ADS` (chaîne, `URL` ou `Request`) ; passage inchangé des autres méthodes, formats, chemins et domaines ; refus du gestionnaire de pubs de Twitch dans un registre webpack simulé (module lancé seulement quand ses dépendances sont là, refus de Twitch conservé, refus refait après remise à zéro, registre d'extension qui plante sans effet, rythme ralenti après 2 minutes) ; retour arrière, autres origines, cadres et double installation.
 - Réponse XML vide, statut 200, événements natifs, en-têtes personnalisés et type de réponse `document`.
 - Annulation avant et après l'envoi, réutilisation d'un XHR, appels synchrones et arguments de la méthode native `open`.
 - Navigation VOD → direct → VOD sans rechargement.

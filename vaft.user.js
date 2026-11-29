@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TwitchAD VAFT MATTEO12SA
 // @namespace    https://github.com/MATTEO12SA/twitch-vaft-violentmonkey
-// @version      38.0.7
-// @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions) et filtre les pré-rolls et mid-rolls VOD VAST pris en charge.
+// @version      38.0.8
+// @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions) filtre les pré-rolls et mid-rolls VOD VAST pris en charge, et refuse les pubs fixes dont la pub à la pause.
 // @updateURL    https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @homepageURL  https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD
@@ -51,7 +51,7 @@
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 93;// Used to prevent conflicts with outdated versions of the scripts
-    const MATTEO12SA_VERSION = '38.0.7';// MATTEO12SA: shown in the console; a test keeps it equal to @version
+    const MATTEO12SA_VERSION = '38.0.8';// MATTEO12SA: shown in the console; a test keeps it equal to @version
     vaftLog('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (window.top === window.self) vaftLog('Twitch Ad Block ' + MATTEO12SA_VERSION + ' chargé', 'info');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -2026,10 +2026,16 @@
         document.addEventListener('pointerup', markPointer, true);
         document.addEventListener('pointermove', (e) => { if (e.buttons) markPointer(e); }, true);// volume slider drag
         document.addEventListener('wheel', markPointer, { capture: true, passive: true });
-        // Keys: any key on a focused player control (Enter, Space), or Twitch's player shortcuts outside a text field.
-        const playerKeys = ['m', 'M', 'k', 'K', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'MediaPlayPause', 'AudioVolumeMute'];
+        // Keys: any key on a focused player control (Enter, Space), Twitch's mute and pause shortcuts outside a text
+        // field, and Space or the arrows only while nothing else has the focus: on a focused button, link or list
+        // outside the player they act on that control, not on the player.
+        const playerKeys = ['m', 'M', 'k', 'K', 'MediaPlayPause', 'AudioVolumeMute'];
+        const pageKeys = [' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
         document.addEventListener('keydown', (e) => {
-            if ((!isTextField(e.target) && !e.ctrlKey && !e.metaKey && !e.altKey && playerKeys.includes(e.key)) || inPlayer(e.target)) {
+            const target = e.target;
+            const nothingFocused = target === document.body || target === document.documentElement || target === document;
+            if (inPlayer(target) || (!isTextField(target) && !e.ctrlKey && !e.metaKey && !e.altKey
+                && (playerKeys.includes(e.key) || (nothingFocused && pageKeys.includes(e.key))))) {
                 playerBufferState.lastUserInputAt = Date.now();
             }
         }, true);
@@ -2041,8 +2047,7 @@
                 const target = e.target;
                 if (!(target instanceof HTMLVideoElement) || playerBufferState.userMuteIntent === target.muted) return;
                 // The player's own <video> (a separate ad video is not always marked yet, e.g. on a VOD).
-                const playerVideo = playerForMonitoringBuffering?.player?.getHTMLVideoElement?.() || getPlayerVideoElement();
-                if (target !== playerVideo) return;
+                if (target !== getOwnPlayerVideo()) return;
                 playerBufferState.userMuteIntent = target.muted;
                 vaftLog('[AD DEBUG] User ' + (target.muted ? 'muted' : 'unmuted') + ' the player — ' + (target.muted ? 'reloads keep it muted' : 'silent re-mute recovery active again'));
             } catch {}
@@ -2546,6 +2551,11 @@
         }
         return null;
     }
+    // MATTEO12SA: the <video> of Twitch's player itself when the player is known, else the first unmarked one. A
+    // separate ad video is only marked on live content, so on a VOD it can come before the player's own.
+    function getOwnPlayerVideo() {
+        return playerForMonitoringBuffering?.player?.getHTMLVideoElement?.() || getPlayerVideoElement();
+    }
     // Hide Twitch's ad break / Turbo promo / stream display ad overlays when we're already blocking ads
     function hideTwitchAdOverlays() {
         if (!cachedPlayerRootDiv || !cachedPlayerRootDiv.isConnected) return;
@@ -2601,7 +2611,12 @@
                 // still restored. Mirrors TTV-AB v12.0.2 ("safely restores videos that Twitch reuses").
                 delete vid.dataset.tasAdHidden;
                 vid.style.removeProperty('display');
-                try { setMutedByScript(vid, false); } catch {}// MATTEO12SA: stamped
+                // MATTEO12SA: stamped only when it is the player's own video, the only one trackUserInput reads: a stamp
+                // for another element would hide a mute by the user in the next second. A player the user muted stays muted.
+                try {
+                    if (vid !== getOwnPlayerVideo()) vid.muted = false;
+                    else if (!playerBufferState.userMuteIntent) setMutedByScript(vid, false);
+                } catch {}
                 vaftLog('[AD DEBUG] Restored recycled <video> — source is no longer an ad (#249)');
             }
         }
@@ -2870,7 +2885,7 @@
             // Existing 3000ms LS-restore timer below acts as ultimate backstop.
             if (hardReload) {
                 try {
-                    const v = getPlayerVideoElement();
+                    const v = getOwnPlayerVideo();// MATTEO12SA: the player's own video; an unmarked ad video playing with sound would clear the user's mute
                     const wasInitiallyUnmuted = v && !v.muted;
                     // Issue #200 fix: also set up restore+backstop when the element is already
                     // muted IF vaft has successfully unmuted at any point earlier this session.
@@ -3404,4 +3419,175 @@
         return originalOpen.apply(this, args);
     };
     window[installedKey] = true;
+})();
+
+// Client-side ads (MATTEO12SA, 38.0.8): Twitch's own ad manager is declined, and a pause-ad request that still leaves gets Twitch's own "no ad" answer.
+(() => {
+    'use strict';
+
+    // Same scope as the VOD module: Twitch's own pages, top frame only.
+    if (window.location.origin !== 'https://www.twitch.tv' && window.location.origin !== 'https://twitch.tv') return;
+    if (window.top !== window.self) return;
+    const installedKey = Symbol.for('MATTEO12SA.vaft.clientAds');
+    if (window[installedKey]) return;
+    window[installedKey] = true;
+    // Opt-out: localStorage 'matteo12sa_blockDisplayAds' = 'false', then reload.
+    try { if (localStorage.getItem('matteo12sa_blockDisplayAds') === 'false') return; } catch {}
+
+    // Same tag as the live engine. Lines that are not shown are the detailed journal (matteo12saDebug()).
+    function log(text, shown) {
+        try {
+            if (!shown && localStorage.getItem('matteo12sa_debug') !== '1') return;
+            console.log('%cMATTEO12SA%c %s', 'background:#9146FF;color:#fff;font-weight:bold;padding:1px 6px;border-radius:3px',
+                shown ? 'color:#22a06b' : 'color:#888', text);
+        } catch {}
+    }
+
+    // Pause ad: asked with fetch to edge.ads.twitch.tv/ads with afmt=PAUSE_ADS, on live and VOD alike (measured on
+    // 29 Nov 2026). Twitch answers an empty 204 when it has no ad, so that answer is given here, without a request.
+    // It only matters when the decline below did not take, since a declined manager does not send it.
+    function isPauseAdRequest(input, init) {
+        try {
+            const isRequest = typeof Request === 'function' && input instanceof Request;
+            if (typeof input !== 'string' && !(input instanceof URL) && !isRequest) return false;
+            const method = init && init.method !== undefined ? init.method : isRequest ? input.method : 'GET';
+            if (typeof method !== 'string' || method.toUpperCase() !== 'GET') return false;
+            const url = new URL(isRequest ? input.url : input, window.location.href);
+            if (url.origin !== 'https://edge.ads.twitch.tv' || url.pathname !== '/ads' || url.username || url.password) return false;
+            const formats = url.searchParams.getAll('afmt');
+            return formats.length === 1 && formats[0] === 'PAUSE_ADS';
+        } catch {
+            return false;
+        }
+    }
+    let blockedPauseAds = 0;
+    const pageFetch = window.fetch;
+    if (typeof pageFetch === 'function') {
+        const fetchWrapper = function (input, init) {
+            if (!isPauseAdRequest(input, init)) return pageFetch.apply(this, arguments);
+            log('Pub à la pause bloquée, demande n° ' + (++blockedPauseAds), true);
+            return Promise.resolve(new Response(null, { status: 204 }));
+        };
+        fetchWrapper.toString = () => 'function fetch() { [native code] }';
+        window.fetch = fetchWrapper;
+    }
+
+    // Display ads (the pause ad among them) come from Twitch's client-side ad manager, which drains its queue as
+    // "declineReason ? cmd.decline(reason) : isReady && cmd.fn()": cmd.fn() sends the request, so a declined manager
+    // asks for nothing. Twitch uses that switch itself (Turbo), and {sendEvent: false} is its own option for not
+    // reporting the decline. The class is found in webpack's module registry by its static methods, so no module
+    // number is written here. Approach of scamorza/TwitchAdBlock and 0rpi/twitch-adblock-userscript (MIT).
+    // Measured on 29 Nov 2026: found in 0.5 s for about 10 ms of work, after which the pause-ad request no longer
+    // leaves, on live and VOD. The VOD pre-roll is asked by the player, not by this manager: the VOD module handles it.
+    const DeclineReason = 'player_size';// a reason from Twitch's own list
+    const FastAttempts = 240;// every 500 ms for 2 min (a cold cache can take ~20 s), then every 10 s
+    const registries = new Map();// registry name -> { req, scanned }: an extension can add a webpack registry of its own
+    let manager = null;
+    let attempts = 0;
+    let declines = 0;
+    let declineFailed = false;
+
+    // webpack runs the callback of a pushed chunk with its require once it owns the array; before that the push is
+    // a plain append, so the entry is taken back out (null: try again later). A string chunk id, as FrankerFaceZ's
+    // wrapper of push expects. false: the callback ran without a usable require, so this registry is not tried again.
+    function getWebpackRequire(queue) {
+        let req = null;
+        const entry = [['matteo12sa-' + Math.random().toString(36).slice(2)], {}, (r) => { req = r; }];
+        queue.push(entry);
+        if (req === null) {
+            const at = queue.indexOf(entry);
+            if (at !== -1) queue.splice(at, 1);
+            return null;
+        }
+        return typeof req === 'function' && req.m ? req : false;
+    }
+    // Name of the require parameter of a module factory: '' when it takes none, null when unreadable.
+    function requireParameter(source) {
+        const head = /^\s*(?:async\s+)?(?:function\b)?\s*[\w$]*\s*\(([^)]*)\)\s*(?:=>|\{)/.exec(source);
+        if (!head) return /^\s*[\w$]+\s*=>/.test(source) ? '' : null;
+        const params = head[1].split(',').map((p) => p.trim());
+        if (params.length < 3 || !params[2]) return '';
+        return /^[\w$]+$/.test(params[2]) ? params[2] : null;
+    }
+    // webpack does not say which modules already ran. Running the manager's module is safe once every module it
+    // requires, directly or not, is registered; before that it would throw half-way and leave a broken module for
+    // Twitch's own code.
+    function dependenciesRegistered(req, id, seen) {
+        if (seen.has(id)) return true;
+        seen.add(id);
+        const factory = Object.prototype.hasOwnProperty.call(req.m, id) ? req.m[id] : null;
+        if (typeof factory !== 'function') return false;
+        const source = Function.prototype.toString.call(factory);
+        const name = requireParameter(source);
+        if (name === null) return false;
+        if (!name) return true;
+        // Module numbers only; the minifier writes round ones in e-notation (381e3 is module 381000).
+        const calls = new RegExp('(?:^|[^\\w$.])' + name.replace(/\$/g, '\\$') + '\\(\\s*(\\d+(?:e\\d+)?)\\s*\\)', 'g');
+        for (const call of source.matchAll(calls)) {
+            if (!dependenciesRegistered(req, String(Number(call[1])), seen)) return false;
+        }
+        return true;
+    }
+    function findManager(req, scanned) {
+        for (const id of Object.keys(req.m)) {
+            if (scanned.has(id)) continue;
+            let source;
+            try { source = Function.prototype.toString.call(req.m[id]); } catch { scanned.add(id); continue; }
+            // Both names: the component that calls startProcessingRequests does not hold the class.
+            if (!source.includes('startProcessingRequests') || !source.includes('declineReason')) { scanned.add(id); continue; }
+            if (!dependenciesRegistered(req, id, new Set())) continue;// tried again on the next attempt
+            scanned.add(id);
+            let exports;
+            try { exports = req(id); } catch { continue; }
+            for (const name of Object.keys(exports || {})) {
+                let value;
+                try { value = exports[name]; } catch { continue; }
+                if (typeof value === 'function' && typeof value.startProcessingRequests === 'function' && typeof value.decline === 'function') {
+                    return value;
+                }
+            }
+        }
+        return null;
+    }
+    function declineDisplayAds() {
+        if (!manager) {
+            attempts++;
+            for (const key of Object.keys(window)) {
+                if (!/^webpackChunk/.test(key) || registries.has(key)) continue;
+                // One registry that throws (a wrapped push, a getter) must not stop the others.
+                try {
+                    const queue = window[key];
+                    const req = queue && typeof queue.push === 'function' ? getWebpackRequire(queue) : null;
+                    if (req !== null) registries.set(key, req ? { req, scanned: new Set() } : null);
+                } catch {}
+            }
+            for (const registry of registries.values()) {
+                if (!registry) continue;
+                try { manager = findManager(registry.req, registry.scanned); } catch {}
+                if (manager) break;
+            }
+            if (!manager) {
+                // Not found, or found but some module it needs never registered.
+                if (attempts === FastAttempts) log('Gestionnaire de pubs de Twitch introuvable ou pas prêt après 2 min, nouvel essai toutes les 10 s');
+                return;
+            }
+            registries.clear();
+            if (manager.declineReason) log('Pubs fixes déjà refusées par Twitch (' + manager.declineReason + ')');
+        }
+        // Checked again every 5 s: declined already, by this script or by Twitch itself (Turbo), is left as it is.
+        if (manager.declineReason || declineFailed) return;
+        try { manager.decline(DeclineReason, { sendEvent: false }); } catch {}
+        if (!manager.declineReason) {
+            declineFailed = true;
+            log('Le refus des pubs fixes n\'a pas pris');
+        } else if (++declines === 1) {
+            log('Pubs fixes refusées à la source (dont la pub à la pause)', true);
+        } else {
+            log('Pubs fixes refusées à nouveau (Twitch avait remis son gestionnaire à zéro)');
+        }
+    }
+    (function tick() {
+        try { declineDisplayAds(); } catch (err) { log('Recherche du gestionnaire de pubs : ' + (err && err.message || err)); }
+        setTimeout(tick, manager ? 5000 : attempts < FastAttempts ? 500 : 10000);
+    })();
 })();

@@ -4,7 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const vm = require('node:vm');
-const { source, legacySource, vodSource, addonSource, makeAdUrl } = require('./helpers.cjs');
+const { source, legacySource, vodSource, clientAdsSource, addonSource, makeAdUrl } = require('./helpers.cjs');
 
 function realm(href = 'https://www.twitch.tv/videos/123456789', framed = false) {
     const calls = [];
@@ -23,7 +23,7 @@ test('release metadata keeps the existing installation and main update URLs', ()
     const metadata = name => source.match(new RegExp('^// @' + name + '\\s+(.+)$', 'm'))?.[1].trim();
     assert.equal(metadata('name'), 'TwitchAD VAFT MATTEO12SA');
     assert.equal(metadata('namespace'), 'https://github.com/MATTEO12SA/twitch-vaft-violentmonkey');
-    assert.equal(metadata('version'), '38.0.7');
+    assert.equal(metadata('version'), '38.0.8');
     // The version printed in the console must follow the published one.
     assert.equal(source.match(/const MATTEO12SA_VERSION = '([^']+)';/)?.[1], metadata('version'));
     assert.equal(metadata('updateURL'), 'https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js');
@@ -65,11 +65,16 @@ test('release metadata keeps the existing installation and main update URLs', ()
 //      limited to two per 5 minutes; the buffer monitor arms its next tick first; two master-playlist guards;
 //  11. 38.0.7: live media playlists lose their #EXT-X-DATERANGE lines of CLASS "twitch-maf-ad" (read as an
 //      attribute, so with ID first as Twitch writes it), which start the ad that shrinks the stream into a corner
-//      (approach of GosuDRM/TTV-AB 28.0.0, Purple Adblock and rrro0orrr/TwitchAdSolutions).
+//      (approach of GosuDRM/TTV-AB 28.0.0, Purple Adblock and rrro0orrr/TwitchAdSolutions); a mute or a pause the
+//      user made, read from their input on the player (approach of Helli24 v68.9.1), is kept across reloads and
+//      respected by the dead-player check; the never-matching "twitch-trigger" signifier is removed;
+//  12. 38.0.8: the user's mute is read on the player's own video, including at hard-reload time; the recycled-video
+//      restore stamps only that video and leaves it muted when the user muted it; Space and the arrows count as
+//      player input only when nothing else has the focus.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        '87609c5ccbf7491dd9bc0dc5eb4326e7ca66a0ca472618b220205ec85688532f');
+        'b1e33f5b97ba603770a798297a7468f5abab8414c4156b62c42871a72ab080ac');
     // No direct console call is left in the engine: everything is tagged.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     assert.ok(body.includes('${vaftLog.toString()}'));
@@ -625,23 +630,27 @@ test('client-side ad slots: twitch-maf-ad lines are removed, everything else is 
 
 // 38.0.7: a mute or a pause the user made is theirs; Twitch's own changes and the script's pre-mute are not.
 test('user input: a mute set by the user survives the next reload, a Twitch mute does not count', () => {
-    const block = legacySource.match(/\n    function trackUserInput\(\) \{\n[\s\S]*?\n    \}\n/)?.[0];
-    assert.ok(block, 'trackUserInput not found');
+    const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '\\(\\) \\{\\n[\\s\\S]*?\\n    \\}\\n'))?.[0];
+    const block = grab('trackUserInput');
+    const ownVideo = grab('getOwnPlayerVideo');
+    assert.ok(block && ownVideo, 'trackUserInput or getOwnPlayerVideo not found');
     const clock = { now: 1000000 };
     const handlers = {};
     class HTMLVideoElement {}
     const video = new HTMLVideoElement();
     video.muted = false;
     const playerBufferState = { lastUserInputAt: 0, lastOwnVolumeChangeAt: 0, userMuteIntent: false };
+    const body = { tagName: 'BODY', closest: () => null };
     const context = vm.createContext({
         Date: { now: () => clock.now }, HTMLVideoElement, playerBufferState,
-        document: { addEventListener: (type, fn) => { handlers[type] = fn; } },
+        document: { body, documentElement: { tagName: 'HTML', closest: () => null }, addEventListener: (type, fn) => { handlers[type] = fn; } },
         getPlayerVideoElement: () => video, vaftLog: () => {}, UserInputWindowMs: 1500, playerForMonitoringBuffering: null
     });
-    vm.runInContext(block + '\ntrackUserInput();', context);
+    vm.runInContext(ownVideo + block + '\ntrackUserInput();', context);
     const inPlayer = { closest: () => ({}) };
     const outside = { closest: () => null };
     const chat = { tagName: 'TEXTAREA', closest: () => null };
+    const button = { tagName: 'BUTTON', closest: () => null };
     const mute = value => { video.muted = value; handlers.volumechange({ target: video }); };
 
     // Twitch mutes on its own (no input): not the user's.
@@ -661,6 +670,36 @@ test('user input: a mute set by the user survives the next reload, a Twitch mute
     clock.now += 5000; handlers.pointerdown({ target: inPlayer }); mute(true); assert.equal(playerBufferState.userMuteIntent, true);
     clock.now += 500; playerBufferState.lastOwnVolumeChangeAt = clock.now; mute(false);
     assert.equal(playerBufferState.userMuteIntent, true, "the script's own unmute does not clear the user's mute");
+
+    // 38.0.8: Space and the arrows act on a focused control outside the player, so they only count with nothing
+    // focused; "m" and "k" are Twitch's shortcuts wherever the focus is, outside a text field.
+    const keyCounts = (target, key) => {
+        playerBufferState.lastUserInputAt = 0;
+        handlers.keydown({ target, key });
+        return playerBufferState.lastUserInputAt === clock.now;
+    };
+    assert.equal(keyCounts(button, ' '), false, 'Space on a button outside the player');
+    assert.equal(keyCounts(outside, 'ArrowDown'), false, 'an arrow on a focused list outside the player');
+    assert.equal(keyCounts(body, ' '), true, 'Space with nothing focused');
+    assert.equal(keyCounts(body, 'ArrowUp'), true, 'an arrow with nothing focused');
+    assert.equal(keyCounts(button, 'm'), true, '"m" on a button outside the player');
+    assert.equal(keyCounts(inPlayer, ' '), true, 'Space on a player control');
+    assert.equal(keyCounts(chat, ' '), false, 'Space in chat');
+    // The player's own video is read, not the first unmarked one: a mute on a separate ad video does not count.
+    class Other extends HTMLVideoElement {}
+    const adVideo = new Other();
+    adVideo.muted = false;
+    context.playerForMonitoringBuffering = { player: { getHTMLVideoElement: () => video } };
+    context.getPlayerVideoElement = () => adVideo;
+    clock.now += 60000; video.muted = true; playerBufferState.userMuteIntent = true;
+    handlers.pointerdown({ target: inPlayer }); adVideo.muted = true; handlers.volumechange({ target: adVideo });
+    adVideo.muted = false; handlers.volumechange({ target: adVideo });
+    assert.equal(playerBufferState.userMuteIntent, true, 'an ad video is not the player');
+    // Same video at hard-reload time and for the recycled-video restore, which stamps only that video.
+    assert.match(legacySource, /const v = getOwnPlayerVideo\(\);\/\/ MATTEO12SA/);
+    assert.ok(legacySource.includes('if (vid !== getOwnPlayerVideo()) vid.muted = false;\n' +
+        '                    else if (!playerBufferState.userMuteIntent) setMutedByScript(vid, false);'));
+    assert.match(legacySource, /if \(target !== getOwnPlayerVideo\(\)\) return;/);
 
     // The hard reload only "recovers" a mute that is not the user's, and the 3 s restore respects it too.
     assert.match(legacySource, /const shouldRecover = playerBufferState\.vaftEverUnmuted && RecoverFromSilentMute && !playerBufferState\.userMuteIntent;/);
@@ -760,7 +799,7 @@ test('candidate loaded first keeps mid-roll support when the legacy companion st
     assert.ok(r.calls[0].args[1].startsWith('data:'));
 });
 
-test('page fetch remains untouched, including pause-ad calls to /ads', () => {
+test('the VOD module alone leaves page fetch untouched (pause ads belong to the client-side ads module)', () => {
     const r = realm();
     const fetch = () => {};
     r.window.fetch = fetch;
@@ -791,4 +830,168 @@ test('pass-through preserves native arity and unusual arguments', () => {
     const unusual = { toString() { throw new Error('should be left to native XHR'); } };
     new r.Xhr().open('GET', unusual);
     assert.equal(r.calls[1].args[1], unusual);
+});
+
+// 38.0.8: client-side ads module. Twitch's ad manager is declined, and a pause-ad fetch gets Twitch's "no ad" 204.
+function clientAdsRealm({ href = 'https://www.twitch.tv/fixture_channel', framed = false, storage = {} } = {}) {
+    const timers = [];
+    const logs = [];
+    const fetchCalls = [];
+    const window = { location: new URL(href) };
+    window.self = window;
+    window.top = framed ? {} : window;
+    const pageFetch = function (...args) { fetchCalls.push({ receiver: this, args }); return Promise.resolve('network'); };
+    window.fetch = pageFetch;
+    const context = vm.createContext({
+        window, URL, Request, Response, localStorage: { getItem: key => (key in storage ? storage[key] : null) },
+        console: { log: (...args) => logs.push(args[3]) },
+        setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }
+    });
+    const run = code => vm.runInContext(code, context);
+    // Runs the pending tick of the module's search loop and returns the delay of the next one.
+    const tick = () => { const next = timers.shift(); assert.ok(next, 'a tick is pending'); next.fn(); return timers[0]?.ms; };
+    return { window, pageFetch, fetchCalls, logs, timers, run, tick };
+}
+// A webpack registry as Twitch's bundle exposes it, with made-up modules: 381494 holds the manager class and needs
+// module 12; 500 only names startProcessingRequests (a component that calls it), like Twitch's.
+function fakeWebpack(modules) {
+    const cache = {};
+    const req = id => {
+        if (!cache[id]) {
+            cache[id] = { exports: {} };
+            modules[id](cache[id], cache[id].exports, req);
+        }
+        return cache[id].exports;
+    };
+    req.m = modules;
+    const queue = [];
+    const takeOver = () => { queue.push = entry => { entry[2](req); return queue.length; }; };
+    return { req, queue, takeOver, ran: () => Object.keys(cache) };
+}
+function managerModules({ needs = '12' } = {}) {
+    return {
+        '12': (e, t, n) => { t.helper = 1; },
+        '500': (e, t, n) => { t.Comp = () => 'startProcessingRequests'; },
+        '381494': new Function('e', 't', 'n', `n(${needs});
+            class F { static startProcessingRequests() {} static decline(reason, options) { F.calls.push([reason, JSON.stringify(options)]); if (F.takes) F.declineReason = reason; } }
+            F.calls = []; F.takes = true; F.declineReason = null; t.F = F;`)
+    };
+}
+
+test('client-side ads: a pause-ad fetch gets an empty 204 without a request, other fetches pass through', async () => {
+    const r = clientAdsRealm();
+    r.run(clientAdsSource);
+    const pause = 'https://edge.ads.twitch.tv/ads?dur=0&afmt=PAUSE_ADS&bp=midroll&pbid=twitch';
+    for (const input of [pause, new URL(pause), new Request(pause)]) {
+        const response = await r.window.fetch(input);
+        assert.equal(response.status, 204);
+        assert.equal(await response.text(), '');
+    }
+    assert.equal(r.fetchCalls.length, 0);
+    assert.deepEqual(r.logs, ['Pub à la pause bloquée, demande n° 1', 'Pub à la pause bloquée, demande n° 2', 'Pub à la pause bloquée, demande n° 3']);
+    const untouched = [
+        ['https://edge.ads.twitch.tv/ads?afmt=PAUSE_ADS', { method: 'POST' }],
+        [new Request(pause, { method: 'POST' })],
+        ['https://edge.ads.twitch.tv/ads?afmt=VIDEO_ADS'],
+        ['https://edge.ads.twitch.tv/ads?afmt=PAUSE_ADS&afmt=PAUSE_ADS'],
+        ['https://edge.ads.twitch.tv/ads/format?afmt=PAUSE_ADS'],
+        ['https://edge.ads.twitch.tv/2018-01-01/3p/ads?afmt=PAUSE_ADS'],
+        ['https://example.test/ads?afmt=PAUSE_ADS'],
+        ['https://user:pw@edge.ads.twitch.tv/ads?afmt=PAUSE_ADS'],
+        ['https://gql.twitch.tv/gql', { method: 'POST', body: '{}' }],
+        [{ toString() { throw new Error('left to the page fetch'); } }]
+    ];
+    for (const args of untouched) {
+        assert.equal(await r.window.fetch.apply(r.window, args), 'network');
+        const call = r.fetchCalls.at(-1);
+        assert.equal(call.receiver, r.window);
+        assert.deepEqual(call.args, args);
+    }
+    assert.equal(r.fetchCalls.length, untouched.length);
+    assert.equal(r.window.fetch.toString(), 'function fetch() { [native code] }');
+});
+
+test('client-side ads: the manager is declined once its dependencies are there, and again if Twitch resets it', () => {
+    const r = clientAdsRealm();
+    const pack = fakeWebpack(managerModules());
+    r.window.webpackChunktwitch_twilight = pack.queue;
+    r.run(clientAdsSource);
+    // Before webpack owns the array, the probe entry is taken back out.
+    assert.equal(pack.queue.length, 0);
+    assert.equal(r.timers[0].ms, 500);
+    pack.takeOver();
+    delete pack.req.m['12'];
+    // The manager's module needs module 12, which is not registered yet: it is not run (it would throw half-way).
+    assert.equal(r.tick(), 500);
+    assert.deepEqual(pack.ran(), []);
+    pack.req.m['12'] = managerModules()['12'];
+    assert.equal(r.tick(), 5000);
+    const F = pack.req('381494').F;
+    assert.deepEqual(F.calls, [['player_size', '{"sendEvent":false}']]);
+    assert.equal(F.declineReason, 'player_size');
+    assert.ok(!pack.ran().includes('500'), 'a module without both names is never run');
+    assert.deepEqual(r.logs, ['Pubs fixes refusées à la source (dont la pub à la pause)']);
+    // Checked every 5 s: nothing while it holds, declined again (journal only) after a reset.
+    r.tick(); assert.equal(F.calls.length, 1);
+    F.declineReason = null;
+    assert.equal(r.tick(), 5000);
+    assert.equal(F.calls.length, 2);
+    assert.equal(r.logs.length, 1);
+});
+
+test('client-side ads: a decline by Twitch is kept, a decline that does not take is not retried', () => {
+    const turbo = clientAdsRealm();
+    const pack = fakeWebpack(managerModules());
+    pack.takeOver();
+    turbo.window.webpackChunktwitch_twilight = pack.queue;
+    pack.req('381494').F.declineReason = 'turbo';
+    turbo.run(clientAdsSource);
+    turbo.tick();
+    assert.deepEqual(pack.req('381494').F.calls, []);
+    assert.equal(pack.req('381494').F.declineReason, 'turbo');
+
+    const stuck = clientAdsRealm();
+    const other = fakeWebpack(managerModules());
+    other.takeOver();
+    stuck.window.webpackChunktwitch_twilight = other.queue;
+    other.req('381494').F.takes = false;
+    stuck.run(clientAdsSource);
+    stuck.tick(); stuck.tick();
+    assert.equal(other.req('381494').F.calls.length, 1);
+    assert.deepEqual(stuck.logs, []);
+});
+
+test('client-side ads: an extension registry that throws does not stop the search, the delay slows down after 2 min', () => {
+    const r = clientAdsRealm();
+    r.window.webpackChunkbroken = { push() { throw new Error('wrapped push'); } };
+    // A registry whose push runs the callback without a usable require is tried once, not on every attempt.
+    let oddPushes = 0;
+    r.window.webpackChunkodd = { push(entry) { oddPushes++; entry[2](() => {}); } };
+    const pack = fakeWebpack(managerModules({ needs: '77' }));
+    pack.takeOver();
+    r.window.webpackChunktwitch_twilight = pack.queue;
+    r.run(clientAdsSource);
+    let delay;
+    for (let i = 0; i < 239; i++) delay = r.tick();
+    assert.equal(delay, 10000, 'every 10 s after 240 attempts');
+    assert.deepEqual(pack.ran(), []);
+    assert.equal(oddPushes, 1);
+    pack.req.m['77'] = (e, t, n) => {};
+    assert.equal(r.tick(), 5000);
+    assert.equal(pack.req('381494').F.declineReason, 'player_size');
+});
+
+test('client-side ads: opt-out, other origins, frames and a second copy install nothing more', () => {
+    for (const options of [{ storage: { matteo12sa_blockDisplayAds: 'false' } }, { href: 'https://player.twitch.tv/?channel=x' }, { framed: true }]) {
+        const r = clientAdsRealm(options);
+        r.run(clientAdsSource);
+        assert.equal(r.window.fetch, r.pageFetch);
+        assert.equal(r.timers.length, 0);
+    }
+    const twice = clientAdsRealm();
+    twice.run(clientAdsSource);
+    const installed = twice.window.fetch;
+    twice.run(clientAdsSource);
+    assert.equal(twice.window.fetch, installed);
+    assert.equal(twice.timers.length, 1);
 });

@@ -78,9 +78,10 @@ for (const [name, executablePath] of browsers) {
                 engine: window.twitchAdSolutionsVersion,
                 simulate: typeof window.simulateAds,
                 reload: typeof window.reloadTwitchPlayer,
-                vodModule: window[Symbol.for('MATTEO12SA.vaft.vodVastTest')]
+                vodModule: window[Symbol.for('MATTEO12SA.vaft.vodVastTest')],
+                clientAdsModule: window[Symbol.for('MATTEO12SA.vaft.clientAds')]
             }));
-            assert.deepEqual(state, { engine: 93, simulate: 'function', reload: 'function', vodModule: true });
+            assert.deepEqual(state, { engine: 93, simulate: 'function', reload: 'function', vodModule: true, clientAdsModule: true });
         });
 
         await t.test('captured shape returns native 200 XML without an external request', async () => {
@@ -150,6 +151,16 @@ for (const [name, executablePath] of browsers) {
             }, makeAdUrl().replace('/2018-01-01/3p/ads?', '/ads?'));
             assert.equal(result.status, 200);
             assert.match(result.body, /fictional-test-ad/);
+        });
+
+        await t.test('a pause-ad fetch gets an empty 204 without a request, through the engine fetch hook too', async () => {
+            const count = networkRequests.length;
+            const result = await page.evaluate(async url => {
+                const response = await fetch(url, { credentials: 'include' });
+                return { status: response.status, ok: response.ok, body: await response.text() };
+            }, makeAdUrl({ afmt: 'PAUSE_ADS' }).replace('/2018-01-01/3p/ads?', '/ads?'));
+            assert.deepEqual(result, { status: 204, ok: true, body: '' });
+            assert.equal(networkRequests.length, count);
         });
 
         await t.test('SPA transition to live passes through, return to VOD is handled', async () => {

@@ -1,5 +1,19 @@
 # Journal des versions
 
+## 38.0.8 — 29 novembre 2026
+
+- **Pub à la pause :** quand on met en pause un direct ou une VOD, la page de Twitch demande une pub fixe à afficher par-dessus le lecteur (`edge.ads.twitch.tv/ads`, format `PAUSE_ADS`, mesuré sur Twitch le 29 novembre). Cette demande passe par `fetch` et ne ressemble pas à la pub vidéo d'avant VOD : le filtre VOD ne la voyait pas, et le README la donnait comme limite.
+- **Refus à la source des pubs fixes :** les pubs fixes (pub à la pause, bannières) sont demandées par le gestionnaire de pubs de la page Twitch. Le script lui dit de les refuser avec l'interrupteur que Twitch utilise lui-même pour les abonnés Turbo, sans l'envoyer à Twitch. Le gestionnaire est retrouvé par le nom de ses fonctions, sans numéro de module écrit en dur. Il n'est lancé qu'une fois que Twitch a chargé tout ce dont il a besoin. Même approche que [scamorza/TwitchAdBlock](https://github.com/scamorza/TwitchAdBlock) et [0rpi/twitch-adblock-userscript](https://github.com/0rpi/twitch-adblock-userscript) (licence MIT). Mesuré sur Twitch : trouvé en une demi-seconde pour environ 10 ms de calcul, puis la demande de pub à la pause ne part plus, en direct comme en VOD. Un refus déjà fait par Twitch (Turbo) est laissé tel quel ; si Twitch remet son gestionnaire à zéro, le refus est refait.
+- **En secours,** si Twitch change son gestionnaire et que le refus ne prend plus, la demande de pub à la pause reçoit sur place la réponse que Twitch donne lui-même quand il n'a pas de pub (204, vide), sans rien envoyer. Seules les demandes `GET` exactement de cette forme sont concernées ; toutes les autres passent sans changement.
+- La pub vidéo d'avant ou pendant une VOD ne passe pas par ce gestionnaire : le filtre VOD de la 37.0.8 reste en place, inchangé.
+- Console : une ligne verte « Pubs fixes refusées à la source (dont la pub à la pause) » au chargement de la page ; « Pub à la pause bloquée » si le secours sert.
+- Pour revenir au comportement de Twitch : `localStorage.setItem('matteo12sa_blockDisplayAds', 'false')` dans la console, puis recharger.
+- **Son coupé, trois finitions de la 38.0.7 :**
+  - le son est lu sur la vidéo du lecteur lui-même, y compris au rechargement de fin de pub. Avant, sur une VOD, une vidéo de pub séparée et pas encore masquée pouvait être prise pour le lecteur ;
+  - quand le script rend le son à une vidéo recyclée par Twitch, cela ne masque plus pendant une seconde une coupure faite par toi sur le lecteur ;
+  - Espace et les flèches ne comptent comme une action sur le lecteur que si rien d'autre n'a le focus : sur un bouton ou une liste hors du lecteur, ces touches agissent sur ce bouton. « m » et « k » comptent partout hors des champs de texte.
+- Rien d'autre ne change : flux de secours, qualité en arrière-plan, pub qui rétrécit le stream et filtre VOD identiques à la 38.0.7.
+
 ## 38.0.7 — 29 novembre 2026
 
 - **Pub qui rétrécit le stream dans un coin :** pendant un direct, Twitch annonce certaines pubs par une ligne de la playlist (`#EXT-X-DATERANGE` de classe `twitch-maf-ad`). La vidéo continue, mais la page lance alors une pub à côté et réduit le stream dans un coin. Le moteur repris de ryanbr cherchait cette ligne avec le mauvais ordre d'attributs (Twitch écrit l'identifiant d'abord) : il ne la voyait jamais et la laissait passer.

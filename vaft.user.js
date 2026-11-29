@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAD VAFT MATTEO12SA
 // @namespace    https://github.com/MATTEO12SA/twitch-vaft-violentmonkey
-// @version      38.0.6
+// @version      38.0.7
 // @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions) et filtre les pré-rolls et mid-rolls VOD VAST pris en charge.
 // @updateURL    https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
@@ -51,7 +51,7 @@
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 93;// Used to prevent conflicts with outdated versions of the scripts
-    const MATTEO12SA_VERSION = '38.0.6';// MATTEO12SA: shown in the console; a test keeps it equal to @version
+    const MATTEO12SA_VERSION = '38.0.7';// MATTEO12SA: shown in the console; a test keeps it equal to @version
     vaftLog('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (window.top === window.self) vaftLog('Twitch Ad Block ' + MATTEO12SA_VERSION + ' chargé', 'info');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -82,11 +82,14 @@
         // prefixed so we don't re-introduce the PR #120 false-positive from bare
         // 'stitched' substring match. The specific twitch-stitched-ad DATERANGE
         // marker is a subset of this prefix.
-        scope.AdSignifiers = ['stitched-ad', 'EXT-X-CUE-OUT', 'twitch-stitched', 'EXT-X-DATERANGE:CLASS="twitch-maf-ad"', 'EXT-X-DATERANGE:CLASS="twitch-trigger"'];
+        // MATTEO12SA: twitch-maf-ad is not an ad break and is no longer listed here, see removeClientAdSlotMarkers.
+        // MATTEO12SA: 'EXT-X-DATERANGE:CLASS="twitch-trigger"' removed too: it never matched either (ID first), and
+        // twitch-trigger is in every live playlist, with or without ads, so it must never become an ad signifier.
+        scope.AdSignifiers = ['stitched-ad', 'EXT-X-CUE-OUT', 'twitch-stitched'];
         // DATERANGE classes confirmed as session/source metadata over weeks of field
         // observation — surface as "candidates" otherwise. Filtered out by the candidate
         // logger so the diagnostic stays focused on genuinely new markers.
-        scope.KnownNonAdSignifiers = ['twitch-session', 'twitch-stream-source', 'twitch-ad-quartile', 'twitch-assignment'];
+        scope.KnownNonAdSignifiers = ['twitch-session', 'twitch-stream-source', 'twitch-ad-quartile', 'twitch-assignment', 'twitch-maf-ad', 'twitch-trigger'];// MATTEO12SA: twitch-maf-ad (see removeClientAdSlotMarkers) and twitch-trigger
         scope.AdSegmentURLPatterns = ['/adsquared/', '/_404/', '/processing'];
         // Precompiled regexes shared across the stripAdSegments hot path. Declared
         // here (serialized into the worker blob with declareOptions) so literals
@@ -149,6 +152,7 @@
         scope.AllSegmentsAreAdSegments = false;
         scope.StreamInfoMaxAgeMs = 30 * 60 * 1000;
         scope.RecoverySegmentsMaxAgeMs = 30 * 1000;// MATTEO12SA: older recovery segments are not replayed, see stripAdSegments
+        scope.RemoveClientAdSlotMarkers = true;// MATTEO12SA: drop Twitch's twitch-maf-ad markers, see removeClientAdSlotMarkers
     }
     function pruneStreamInfos() {
         const now = Date.now();
@@ -188,6 +192,7 @@
             Urls: Object.create(null),// xxx.m3u8 -> { Resolution: "284x160", FrameRate: 30.0 }
             ResolutionList: [],
             RequestedAds: new Set(),
+            RemovedClientAdSlots: new Set(),// MATTEO12SA: twitch-maf-ad slot IDs already reported, see removeClientAdSlotMarkers
             // Modified m3u8 state
             ModifiedM3U8: null,
             IsUsingModifiedM3U8: false,
@@ -415,6 +420,7 @@
                     const pendingFetchRequests = new Map();
                     ${vaftLog.toString()}
                     ${hasAdTags.toString()}
+                    ${removeClientAdSlotMarkers.toString()}
                     ${getMatchedAdSignifiers.toString()}
                     ${stripAdSegments.toString()}
                     ${videoCodecFamily.toString()}
@@ -445,6 +451,7 @@
                     FastAutoplayFirstTry = ${FastAutoplayFirstTry};
                     BackupSwapFirst = ${BackupSwapFirst};
                     SoftReloadNoStrip = ${SoftReloadNoStrip};
+                    RemoveClientAdSlotMarkers = ${RemoveClientAdSlotMarkers};
                     ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
                     GQLDeviceID = ${GQLDeviceID ? JSON.stringify(GQLDeviceID) : null};
                     AuthorizationHeader = ${AuthorizationHeader ? JSON.stringify(AuthorizationHeader) : undefined};
@@ -651,7 +658,8 @@
                     return new Promise(function(resolve, reject) {
                         const processAfter = async function(response) {
                             if (response.status === 200) {
-                                resolve(new Response(await processM3U8(url, await response.text(), realFetch)));
+                                // MATTEO12SA: removeClientAdSlotMarkers acts on tracked (live) streams only, the same test processM3U8 makes.
+                                resolve(new Response(removeClientAdSlotMarkers(await processM3U8(url, await response.text(), realFetch), StreamInfosByUrl[url])));
                             } else {
                                 resolve(response);
                             }
@@ -821,6 +829,39 @@
             return newServerTime ? encodingsM3u8.replace(/(#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE=")[^"]+(")/, `$1${newServerTime}$2`) : encodingsM3u8;
         }
         return newServerTime ? encodingsM3u8.replace(/(SERVER-TIME=")[0-9.]+"/, `SERVER-TIME="${newServerTime}"`) : encodingsM3u8;
+    }
+    // MATTEO12SA: client-side ad slots. On a live stream Twitch announces some ads with an
+    // #EXT-X-DATERANGE line of CLASS "twitch-maf-ad" (ID first, then CLASS, PLANNED-DURATION and
+    // X-TTV-MAF-AD-* attributes). The live video goes on, and the page answers the marker with an ad
+    // played beside it: the stream shrinks into a corner next to the ad ("squeezeback"). Upstream
+    // listed 'EXT-X-DATERANGE:CLASS="twitch-maf-ad"' as an ad signifier, which never matches because
+    // ID comes first, and did nothing else with it. The line is now removed from every live media
+    // playlist before it reaches the player, reading CLASS as an attribute so the order does not
+    // matter; segments are untouched, so there is no backup switch and no quality change. Same
+    // approach as GosuDRM/TTV-AB 28.0.0, Purple Adblock and rrro0orrr/TwitchAdSolutions.
+    // Opt-out: localStorage 'matteo12sa_blockShrinkAds' = 'false'. Serialized into the worker.
+    function removeClientAdSlotMarkers(textStr, streamInfo) {
+        if (!RemoveClientAdSlotMarkers || !streamInfo || !textStr.includes('twitch-maf-ad')) {
+            return textStr;
+        }
+        // Plain text tests on the attribute list: nothing here can throw on an odd value, and other DATERANGE
+        // lines (session, stream source...) are left without being parsed.
+        return textStr.replace(/^#EXT-X-DATERANGE:([^\r\n]*)(?:\r?\n|$)/gm, (line, attributeText) => {
+            if (!/(?:^|,)CLASS="twitch-maf-ad"(?:,|$)/.test(attributeText)) {
+                return line;
+            }
+            const slotId = ((/(?:^|,)ID="([^"]*)"/.exec(attributeText) || /(?:^|,)START-DATE="([^"]*)"/.exec(attributeText) || [])[1]) || '';
+            if (!streamInfo.RemovedClientAdSlots.has(slotId)) {
+                streamInfo.RemovedClientAdSlots.add(slotId);
+                if (streamInfo.RemovedClientAdSlots.size > 50) {
+                    streamInfo.RemovedClientAdSlots.delete(streamInfo.RemovedClientAdSlots.values().next().value);
+                }
+                const planned = Number((/(?:^|,)PLANNED-DURATION=([0-9.]+)/.exec(attributeText) || [])[1]);
+                vaftLog('[AD DEBUG] Client-side ad slot marker removed (' + slotId + (Number.isFinite(planned) && planned > 0 ? ', planned ' + Math.round(planned) + 's' : '') + ') on ' + streamInfo.ChannelName);
+                vaftLog('Pub en incrustation empêchée sur ' + streamInfo.ChannelName + ' (le stream garde sa taille)', 'ok');
+            }
+            return '';
+        });
     }
     function hasAdTags(textStr) {
         return AdSignifiers.some((s) => s && textStr.includes(s));
@@ -1958,8 +1999,55 @@
         weJustPaused: 0,
         inAdBreak: false,
         vaftEverUnmuted: false,
-        lastReloadPath: null// MATTEO12SA: page of the last reload done by the script, see checkDeadPlayer
+        lastReloadPath: null,// MATTEO12SA: page of the last reload done by the script, see checkDeadPlayer
+        lastUserInputAt: 0,// MATTEO12SA: last click, drag, wheel or key aimed at the player, see trackUserInput
+        lastOwnVolumeChangeAt: 0,// MATTEO12SA: the script's own mute/unmute around a reload, not the user's
+        userMuteIntent: false,// MATTEO12SA: the user muted the player themselves
+        userPausedByInput: false// MATTEO12SA: the current pause follows the user's own input
     };
+    // MATTEO12SA: the user's own mute and pause, after Helli24/TwitchAdSolutions v68.9.1 (also in rrro0orrr 68.5.45).
+    // A mute/unmute or a pause of the player's <video> within 1.5 s of input aimed at the player (click, drag or wheel
+    // on the player, or one of Twitch's player keys outside a text field: mute button, volume slider, "m", space, "k",
+    // arrows) is the user's choice; changes without such input are Twitch's own (autoplay policy, silent re-mute after
+    // a reload) or the script's (its own mute and unmute around a reload are ignored). Upstream treated every mute on a hard reload as Twitch's
+    // silent re-mute once the script had unmuted once, so a mute set by the user was undone after the next ad.
+    // Media events do not bubble: listened to in the capture phase on document.
+    const UserInputWindowMs = 1500;
+    // Every mute/unmute done by the script goes through here, so trackUserInput never takes it for the user's.
+    function setMutedByScript(video, muted) {
+        playerBufferState.lastOwnVolumeChangeAt = Date.now();
+        video.muted = muted;
+    }
+    function trackUserInput() {
+        const inPlayer = (el) => !!el && typeof el.closest === 'function' && !!el.closest('.video-player, [data-a-target="video-player"]');
+        const isTextField = (el) => !!el && (el.isContentEditable === true || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName || ''));
+        const markPointer = (e) => { if (inPlayer(e.target)) playerBufferState.lastUserInputAt = Date.now(); };
+        document.addEventListener('pointerdown', markPointer, true);
+        document.addEventListener('pointerup', markPointer, true);
+        document.addEventListener('pointermove', (e) => { if (e.buttons) markPointer(e); }, true);// volume slider drag
+        document.addEventListener('wheel', markPointer, { capture: true, passive: true });
+        // Keys: any key on a focused player control (Enter, Space), or Twitch's player shortcuts outside a text field.
+        const playerKeys = ['m', 'M', 'k', 'K', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'MediaPlayPause', 'AudioVolumeMute'];
+        document.addEventListener('keydown', (e) => {
+            if ((!isTextField(e.target) && !e.ctrlKey && !e.metaKey && !e.altKey && playerKeys.includes(e.key)) || inPlayer(e.target)) {
+                playerBufferState.lastUserInputAt = Date.now();
+            }
+        }, true);
+        document.addEventListener('volumechange', (e) => {
+            try {
+                // Cheap tests first: volumechange fires on every step of a volume drag.
+                const now = Date.now();
+                if (now - playerBufferState.lastOwnVolumeChangeAt < 1000 || now - playerBufferState.lastUserInputAt > UserInputWindowMs) return;
+                const target = e.target;
+                if (!(target instanceof HTMLVideoElement) || playerBufferState.userMuteIntent === target.muted) return;
+                // The player's own <video> (a separate ad video is not always marked yet, e.g. on a VOD).
+                const playerVideo = playerForMonitoringBuffering?.player?.getHTMLVideoElement?.() || getPlayerVideoElement();
+                if (target !== playerVideo) return;
+                playerBufferState.userMuteIntent = target.muted;
+                vaftLog('[AD DEBUG] User ' + (target.muted ? 'muted' : 'unmuted') + ' the player — ' + (target.muted ? 'reloads keep it muted' : 'silent re-mute recovery active again'));
+            } catch {}
+        }, true);
+    }
     // MATTEO12SA: dead-player recovery. A reload by the script can leave the player dead: Twitch's error screen with
     // its code ("(Erreur 2000)" in French, "(Error #4000)" in English, e.g. "No playable format" on 1440p HEVC), or a
     // live video still empty (readyState 0, nothing buffered). Upstream dropped every reload request while the player
@@ -1987,7 +2075,8 @@
             const afterOurReload = sinceReload <= 60000 && playerBufferState.lastReloadPath === location.pathname;
             // With the background-quality guard switched off, Twitch itself keeps a restarted player idle in a hidden tab.
             const idleByTwitch = isPageHidden() && !pageReportedVisible;
-            const dead = (code && (afterOurReload || playerBufferState.inAdBreak)) || (empty && afterOurReload && !idleByTwitch);
+            // A video the user paused can also hold no data: it is left alone (the error screen is acted on either way).
+            const dead = (code && (afterOurReload || playerBufferState.inAdBreak)) || (empty && afterOurReload && !idleByTwitch && !playerBufferState.userPausedByInput);
             if (!dead || document.pictureInPictureElement) {
                 deadPlayerState.since = 0;
                 return;
@@ -2096,12 +2185,16 @@
                 if (video && !video.__tasIntentHooked) {
                     video.__tasIntentHooked = true;
                     video.addEventListener('pause', () => {
-                        if (!playerBufferState.weJustPaused || (Date.now() - playerBufferState.weJustPaused) > 2000) {
+                        const notOurPause = !playerBufferState.weJustPaused || (Date.now() - playerBufferState.weJustPaused) > 2000;
+                        if (notOurPause) {
                             playerBufferState.userPauseIntent = true;
                         }
+                        // MATTEO12SA: the user's pause = not the script's (reload teardown) and right after their input.
+                        playerBufferState.userPausedByInput = notOurPause && Date.now() - playerBufferState.lastUserInputAt <= UserInputWindowMs;
                     });
                     video.addEventListener('play', () => {
                         playerBufferState.userPauseIntent = false;
+                        playerBufferState.userPausedByInput = false;// MATTEO12SA
                         playerBufferState.loggedPauseIntent = false;
                     });
                 }
@@ -2128,6 +2221,7 @@
                               playerBufferState.fixAttempts = 0;
                               playerBufferState.recoveryReloadUsed = false;
                               playerBufferState.userPauseIntent = false;
+                              playerBufferState.userPausedByInput = false;// MATTEO12SA
                               playerBufferState.loggedPauseIntent = false;
                           }
                       }
@@ -2507,7 +2601,7 @@
                 // still restored. Mirrors TTV-AB v12.0.2 ("safely restores videos that Twitch reuses").
                 delete vid.dataset.tasAdHidden;
                 vid.style.removeProperty('display');
-                try { vid.muted = false; } catch {}
+                try { setMutedByScript(vid, false); } catch {}// MATTEO12SA: stamped
                 vaftLog('[AD DEBUG] Restored recycled <video> — source is no longer an ad (#249)');
             }
         }
@@ -2750,6 +2844,7 @@
             playerBufferState.lastReloadPath = location.pathname;// MATTEO12SA
             playerBufferState.adStallStartAt = 0;// clear stale stall timer so post-reload readyState=0 isn't attributed to pre-reload stall
             playerBufferState.userPauseIntent = false;
+            playerBufferState.userPausedByInput = false;// MATTEO12SA: the new <video> may never fire 'play' on the old flag
             playerBufferState.loggedPauseIntent = false;
             // playerForMonitoringBuffering re-acquired fresh every tick — no manual invalidation needed
             // Hard reload for 'early' (mid-break escape — fresh session gets new ad-decision bucket).
@@ -2785,10 +2880,17 @@
                     // session-mute users have vaftEverUnmuted=false → backstop never engages
                     // → mute respected. Disabled by twitchAdSolutions_recoverFromSilentMute=
                     // false for users who deliberately mute mid-session.
-                    const shouldRecover = playerBufferState.vaftEverUnmuted && RecoverFromSilentMute;
+                    // MATTEO12SA: a mute the user set (trackUserInput) is never "recovered".
+                    // A player that has sound when the reload starts proves the user's mute is over, even if the unmute
+                    // was not seen (picture-in-picture button, or an unmute inside the script's own window).
+                    if (wasInitiallyUnmuted) playerBufferState.userMuteIntent = false;
+                    const shouldRecover = playerBufferState.vaftEverUnmuted && RecoverFromSilentMute && !playerBufferState.userMuteIntent;
+                    if (v && v.muted && playerBufferState.userMuteIntent) {
+                        vaftLog('[AD DEBUG] Hard reload: player muted by the user — keeping it muted');
+                    }
                     if (v && (wasInitiallyUnmuted || shouldRecover)) {
                         if (wasInitiallyUnmuted) {
-                            v.muted = true;
+                            setMutedByScript(v, true);// MATTEO12SA: stamped, so trackUserInput does not take it for the user's
                         }
                         // setSrc({isNewMediaPlayerInstance:true}) replaces the <video> element,
                         // so a listener on the original `v` never fires — events fire on the
@@ -2807,8 +2909,8 @@
                             document.removeEventListener('loadeddata', listener, true);
                             try {
                                 const cur = getPlayerVideoElement();
-                                if (cur) {
-                                    cur.muted = false;
+                                if (cur && !playerBufferState.userMuteIntent) {// MATTEO12SA: not if the user muted meanwhile
+                                    setMutedByScript(cur, false);// MATTEO12SA: stamped, so trackUserInput does not take it for the user's
                                     playerBufferState.vaftEverUnmuted = true;
                                 }
                                 // Undo OUR pre-mute if it landed on a different element than `cur`.
@@ -2819,8 +2921,8 @@
                                 // Gated on wasInitiallyUnmuted so it only ever clears a mute we set —
                                 // it can never unmute an ad video. No-op on a normal hard reload, where
                                 // the old element is disconnected.
-                                if (v && v !== cur && v.isConnected && v.muted && wasInitiallyUnmuted) {
-                                    v.muted = false;
+                                if (v && v !== cur && v.isConnected && v.muted && wasInitiallyUnmuted && !playerBufferState.userMuteIntent) {
+                                    setMutedByScript(v, false);// MATTEO12SA: stamped, so trackUserInput does not take it for the user's
                                     vaftLog('[AD DEBUG] Restore — cleared leaked pre-mute on the original element (cur resolved to a different <video>) — issue #248');
                                 }
                             } catch {}
@@ -2843,18 +2945,20 @@
                             try {
                                 const cur = getPlayerVideoElement();
                                 if (cur && cur.muted) {
-                                    if (playerBufferState.userPauseIntent) {
+                                    if (playerBufferState.userMuteIntent) {// MATTEO12SA: the user muted it, possibly after the reload started
+                                        vaftLog('[AD DEBUG] Hard reload backstop SKIPPED — muted by the user');
+                                    } else if (playerBufferState.userPauseIntent) {
                                         vaftLog('[AD DEBUG] Hard reload backstop SKIPPED — element muted at 5500ms but userPauseIntent set (likely false-positive pause event during MSE teardown — issue #200 follow-up)');
                                     } else {
-                                        cur.muted = false;
+                                        setMutedByScript(cur, false);// MATTEO12SA: stamped, so trackUserInput does not take it for the user's
                                         playerBufferState.vaftEverUnmuted = true;
                                         vaftLog('[AD DEBUG] Hard reload backstop unmute fired — element was still muted at 5500ms (initial: ' + (wasInitiallyUnmuted ? 'unmuted, we pre-muted' : 'already-muted on entry — recovering from silent Twitch re-mute') + ')');
                                     }
                                 }
                                 // Same leaked-pre-mute catch as in restore(), at the backstop — see #248.
                                 if (v && v !== cur && v.isConnected && v.muted && wasInitiallyUnmuted
-                                    && !playerBufferState.userPauseIntent) {
-                                    v.muted = false;
+                                    && !playerBufferState.userPauseIntent && !playerBufferState.userMuteIntent) {
+                                    setMutedByScript(v, false);// MATTEO12SA: stamped, so trackUserInput does not take it for the user's
                                     vaftLog('[AD DEBUG] Backstop — cleared leaked pre-mute on the original element (cur resolved to a different <video>) — issue #248');
                                 }
                             } catch {}
@@ -2904,8 +3008,8 @@
                         // Twitch writes video-muted as '{"default":true}' when user muted via UI;
                         // Chrome autoplay policy can mute even if user didn't (no LS signal).
                         const userIntendedMute = currentMutedLS && currentMutedLS.includes('"default":true');
-                        if (playerVideo && playerVideo.muted && !userIntendedMute) {
-                            playerVideo.muted = false;
+                        if (playerVideo && playerVideo.muted && !userIntendedMute && !playerBufferState.userMuteIntent) {// MATTEO12SA: and not muted by the user
+                            setMutedByScript(playerVideo, false);// MATTEO12SA: stamped, so trackUserInput does not take it for the user's
                         }
                         // Correct live drift after reload.
                         // For hard reload with large drift (>5s), hard-seek to live edge to flush
@@ -3161,6 +3265,10 @@
             RecoverFromSilentMute = false;
             vaftLog('[AD DEBUG] RecoverFromSilentMute disabled via localStorage — hard-reload backstop respects already-muted state, mid-session manual mutes preserved across reloads');
         }
+        if (localStorage.getItem('matteo12sa_blockShrinkAds') === 'false') {// MATTEO12SA
+            RemoveClientAdSlotMarkers = false;
+            vaftLog('[AD DEBUG] Client-side ad slot markers kept via localStorage — Twitch may shrink the stream for an ad');
+        }
         const lsSoftReloadNoStrip = localStorage.getItem('twitchAdSolutions_softReloadNoStrip');
         if (lsSoftReloadNoStrip === 'false') {
             SoftReloadNoStrip = false;
@@ -3180,6 +3288,7 @@
     } catch {}
     vaftLog('[AD DEBUG] Config: ReloadPlayerAfterAd = ' + ReloadPlayerAfterAd + ', ForceAccessTokenPlayerType = ' + ForceAccessTokenPlayerType + ', PinBackupPlayerType = ' + PinBackupPlayerType);
     keepPageVisibleForTwitch();// MATTEO12SA
+    trackUserInput();// MATTEO12SA
     hookWindowWorker();
     hookFetch();
     // Hook XHR to detect CSAI ad requests that bypass fetch

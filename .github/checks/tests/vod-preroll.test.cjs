@@ -23,7 +23,7 @@ test('release metadata keeps the existing installation and main update URLs', ()
     const metadata = name => source.match(new RegExp('^// @' + name + '\\s+(.+)$', 'm'))?.[1].trim();
     assert.equal(metadata('name'), 'TwitchAD VAFT MATTEO12SA');
     assert.equal(metadata('namespace'), 'https://github.com/MATTEO12SA/twitch-vaft-violentmonkey');
-    assert.equal(metadata('version'), '38.0.6');
+    assert.equal(metadata('version'), '38.0.7');
     // The version printed in the console must follow the published one.
     assert.equal(source.match(/const MATTEO12SA_VERSION = '([^']+)';/)?.[1], metadata('version'));
     assert.equal(metadata('updateURL'), 'https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js');
@@ -62,11 +62,14 @@ test('release metadata keeps the existing installation and main update URLs', ()
 //      'error-recovery' reload that also works on a player that looks paused; right after a reload the single
 //      backup probe starts at the head of the order and an ad-laden commit is never pinned (xBandaku 68.5.44,
 //      rrro0orrr 68.5.48); page values written into the worker code are JSON strings; worker-crash reloads are
-//      limited to two per 5 minutes; the buffer monitor arms its next tick first; two master-playlist guards.
+//      limited to two per 5 minutes; the buffer monitor arms its next tick first; two master-playlist guards;
+//  11. 38.0.7: live media playlists lose their #EXT-X-DATERANGE lines of CLASS "twitch-maf-ad" (read as an
+//      attribute, so with ID first as Twitch writes it), which start the ad that shrinks the stream into a corner
+//      (approach of GosuDRM/TTV-AB 28.0.0, Purple Adblock and rrro0orrr/TwitchAdSolutions).
 test('live engine is upstream vaft 68.5.7 with only the documented changes', () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        '7084f3e7b6013c76493d8f37b4d154588c78dea3ab6dc5db91757a8ea236a478');
+        '87609c5ccbf7491dd9bc0dc5eb4326e7ca66a0ca472618b220205ec85688532f');
     // No direct console call is left in the engine: everything is tagged.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     assert.ok(body.includes('${vaftLog.toString()}'));
@@ -489,6 +492,13 @@ test('dead player: error screen or empty video after our reload gets an error-re
     empty.clock.now += 1500; empty.check();
     assert.deepEqual(empty.reloads(), ['reload false,true,error-recovery']);
     // A loading video (data on the way) is not dead, and nor is an idle player in a hidden tab when Twitch sees it hidden.
+    // A video the user paused (pause right after their input) can hold no data either: never reloaded.
+    const paused = make(); paused.ourReload(); paused.video.readyState = 0; paused.video.buffered = { length: 0 }; paused.playerBufferState.userPausedByInput = true;
+    for (let s = 0; s < 30; s++) { paused.clock.now += 1000; paused.check(); }
+    assert.deepEqual(paused.reloads(), []);
+    // The error screen is acted on even then: the player is dead, not paused.
+    paused.page.gateText = '(Erreur 2000)'; paused.check(); paused.clock.now += 2100; paused.check();
+    assert.equal(paused.reloads().length, 1);
     const loading = make(); loading.ourReload(); loading.video.readyState = 1; loading.video.buffered = { length: 0 };
     const idle = make(); idle.ourReload(); idle.video.readyState = 0; idle.video.buffered = { length: 0 }; idle.page.hidden = true; idle.page.reported = false;
     for (const t of [loading, idle]) { for (let s = 0; s < 30; s++) { t.clock.now += 1000; t.check(); } assert.deepEqual(t.reloads(), []); }
@@ -552,6 +562,125 @@ test('worker code: page values are written as JSON strings', () => {
     assert.equal(empty.ForceAccessTokenPlayerType, 'popout');
     assert.equal(empty.GQLDeviceID, null);
     assert.equal(empty.AuthorizationHeader, undefined);
+});
+
+// 38.0.7: the marker that starts the "stream shrinks into a corner" ad is removed from live playlists.
+test('client-side ad slots: twitch-maf-ad lines are removed, everything else is kept', () => {
+    const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '\\([^)]*\\) \\{\\n[\\s\\S]*?\\n    \\}\\n'))?.[0];
+    const pieces = ['parseAttributes', 'removeClientAdSlotMarkers'].map(grab);
+    assert.ok(pieces.every(Boolean), 'functions not found');
+    const make = enabled => {
+        const logs = [];
+        const context = vm.createContext({ RemoveClientAdSlotMarkers: enabled, Number, String, Set, Math, JSON, Object,
+            vaftLog: (text, level) => logs.push((level || 'debug') + ': ' + text) });
+        vm.runInContext(pieces.join('\n'), context);
+        return { logs, run: (text, info) => vm.runInContext('removeClientAdSlotMarkers', context)(text, info) };
+    };
+    // Shape of the real line (ID first, X-TTV-MAF-AD-* attributes), values made up.
+    const maf = (id, cls = 'twitch-maf-ad') => '#EXT-X-DATERANGE:ID="' + id + '",CLASS="' + cls + '",START-DATE="2026-11-29T12:00:00.000Z",PLANNED-DURATION=60.000,END-ON-NEXT=YES,X-TTV-MAF-AD-PRIMARY-POD="6",X-TTV-MAF-AD-DECISION="QUJD=="';
+    const playlist = eol => ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:100',
+        '#EXT-X-DATERANGE:ID="source-1",CLASS="twitch-stream-source",START-DATE="2026-11-29T11:00:00.000Z",END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="live"',
+        maf('maf-ad-1'), '#EXT-X-DATERANGE:CLASS="twitch-maf-ad",ID="maf-ad-reordered",START-DATE="2026-11-29T12:00:01.000Z"',
+        maf('maf-ad-like', 'twitch-maf-ad-preview'),
+        '#EXTINF:2.000,live', 'https://cdn.example/seg-100.ts', '#EXTINF:2.000,live', 'https://cdn.example/seg-101.ts', maf('maf-ad-2')].join(eol);
+
+    for (const eol of ['\n', '\r\n']) {
+        const t = make(true);
+        const info = { ChannelName: 'somechannel', RemovedClientAdSlots: new Set() };
+        const out = t.run(playlist(eol), info);
+        assert.doesNotMatch(out, /CLASS="twitch-maf-ad"/);
+        assert.match(out, /twitch-maf-ad-preview/, 'a lookalike class is kept');
+        assert.match(out, /twitch-stream-source/);
+        assert.equal(out.split(eol).filter(l => l.startsWith('#EXTINF')).length, 2, 'segments untouched');
+        assert.ok(out.endsWith('seg-101.ts' + eol) || out.endsWith('seg-101.ts'), 'last line removed cleanly');
+        assert.doesNotMatch(out, new RegExp(eol === '\n' ? '\\n\\n' : '\\r\\n\\r\\n'), 'no blank line left behind');
+        // One console line per slot, also when the same playlist comes back on the next poll.
+        t.run(playlist(eol), info);
+        assert.equal(t.logs.filter(l => l.startsWith('ok: Pub en incrustation empêchée sur somechannel')).length, 3);
+        assert.ok(t.logs.some(l => /maf-ad-1, planned 60s/.test(l)));
+    }
+    // A value parseAttributes cannot read (invalid JSON escape) must not throw: the marker still goes, the rest stays.
+    const broken = ['#EXTM3U', '#EXT-X-DATERANGE:ID="odd",CLASS="twitch-stream-source",X-ODD="a\\qb"',
+        '#EXT-X-DATERANGE:ID="maf-ad-odd",CLASS="twitch-maf-ad",X-TTV-MAF-AD-ODD="c\\qd"', '#EXTINF:2.000,live', 'https://cdn.example/x.ts'].join('\n');
+    const repaired = make(true).run(broken, { ChannelName: 'x', RemovedClientAdSlots: new Set() });
+    assert.doesNotMatch(repaired, /maf-ad-odd/);
+    assert.match(repaired, /CLASS="twitch-stream-source"/);
+    // The marker is no longer an ad-break signifier (it never matched, ID comes first), and the logger knows it.
+    assert.doesNotMatch(legacySource, /scope\.AdSignifiers = \[[^\]]*(twitch-maf-ad|EXT-X-DATERANGE)/);
+    assert.match(legacySource, /scope\.KnownNonAdSignifiers = \[[^\]]*'twitch-maf-ad', 'twitch-trigger'\]/);
+    // Opt-out, or a playlist without the marker: returned as is.
+    const off = make(false);
+    assert.equal(off.run(playlist('\n'), { ChannelName: 'x', RemovedClientAdSlots: new Set() }), playlist('\n'));
+    const plain = '#EXTM3U\n#EXTINF:2.000,live\nhttps://cdn.example/a.ts';
+    assert.equal(make(true).run(plain, { ChannelName: 'x', RemovedClientAdSlots: new Set() }), plain);
+    // Wired on the worker's media playlist answer, for tracked (live) streams only, and switchable.
+    assert.match(legacySource, /resolve\(new Response\(removeClientAdSlotMarkers\(await processM3U8\(url, await response\.text\(\), realFetch\), StreamInfosByUrl\[url\]\)\)\);/);
+    // An untracked playlist (no stream info) is returned as is.
+    assert.equal(make(true).run(playlist('\n'), undefined), playlist('\n'));
+    assert.match(legacySource, /RemovedClientAdSlots: new Set\(\),/);
+    assert.ok(legacySource.includes('${removeClientAdSlotMarkers.toString()}'));
+    assert.ok(legacySource.includes('RemoveClientAdSlotMarkers = ${RemoveClientAdSlotMarkers};'));
+    assert.ok(legacySource.includes("localStorage.getItem('matteo12sa_blockShrinkAds') === 'false'"));
+});
+
+// 38.0.7: a mute or a pause the user made is theirs; Twitch's own changes and the script's pre-mute are not.
+test('user input: a mute set by the user survives the next reload, a Twitch mute does not count', () => {
+    const block = legacySource.match(/\n    function trackUserInput\(\) \{\n[\s\S]*?\n    \}\n/)?.[0];
+    assert.ok(block, 'trackUserInput not found');
+    const clock = { now: 1000000 };
+    const handlers = {};
+    class HTMLVideoElement {}
+    const video = new HTMLVideoElement();
+    video.muted = false;
+    const playerBufferState = { lastUserInputAt: 0, lastOwnVolumeChangeAt: 0, userMuteIntent: false };
+    const context = vm.createContext({
+        Date: { now: () => clock.now }, HTMLVideoElement, playerBufferState,
+        document: { addEventListener: (type, fn) => { handlers[type] = fn; } },
+        getPlayerVideoElement: () => video, vaftLog: () => {}, UserInputWindowMs: 1500, playerForMonitoringBuffering: null
+    });
+    vm.runInContext(block + '\ntrackUserInput();', context);
+    const inPlayer = { closest: () => ({}) };
+    const outside = { closest: () => null };
+    const chat = { tagName: 'TEXTAREA', closest: () => null };
+    const mute = value => { video.muted = value; handlers.volumechange({ target: video }); };
+
+    // Twitch mutes on its own (no input): not the user's.
+    mute(true); assert.equal(playerBufferState.userMuteIntent, false);
+    // Click on the player's mute button, then the mute: the user's choice, until they unmute the same way.
+    mute(false); clock.now += 5000; handlers.pointerdown({ target: inPlayer }); clock.now += 200; mute(true);
+    assert.equal(playerBufferState.userMuteIntent, true);
+    clock.now += 60000; mute(false); assert.equal(playerBufferState.userMuteIntent, true, 'an unmute without input does not clear it');
+    handlers.keydown({ target: outside, key: 'm' }); mute(false); mute(true); mute(false);
+    assert.equal(playerBufferState.userMuteIntent, false, 'key "m" outside a text field counts');
+    // Typing in chat, a click elsewhere on the page, or the script's own pre-mute: not the user's mute.
+    clock.now += 10000; handlers.keydown({ target: chat, key: 'm' }); handlers.keydown({ target: outside, key: 'F12' }); handlers.keydown({ target: outside, key: 'm', ctrlKey: true }); handlers.pointerdown({ target: outside }); mute(true);
+    assert.equal(playerBufferState.userMuteIntent, false);
+    mute(false); handlers.pointerdown({ target: inPlayer }); playerBufferState.lastOwnVolumeChangeAt = clock.now; mute(true);
+    assert.equal(playerBufferState.userMuteIntent, false);
+    // The script's own unmute right after a click on the player is not the user's unmute either.
+    clock.now += 5000; handlers.pointerdown({ target: inPlayer }); mute(true); assert.equal(playerBufferState.userMuteIntent, true);
+    clock.now += 500; playerBufferState.lastOwnVolumeChangeAt = clock.now; mute(false);
+    assert.equal(playerBufferState.userMuteIntent, true, "the script's own unmute does not clear the user's mute");
+
+    // The hard reload only "recovers" a mute that is not the user's, and the 3 s restore respects it too.
+    assert.match(legacySource, /const shouldRecover = playerBufferState\.vaftEverUnmuted && RecoverFromSilentMute && !playerBufferState\.userMuteIntent;/);
+    assert.match(legacySource, /setMutedByScript\(v, true\);\/\/ MATTEO12SA/);
+    // An audible player at reload time clears a mute flag the script did not see being lifted.
+    assert.match(legacySource, /if \(wasInitiallyUnmuted\) playerBufferState\.userMuteIntent = false;\n\s*const shouldRecover/);
+    // Every unmute done by the script around a reload is stamped and skipped for a mute the user made meanwhile.
+    assert.match(legacySource, /if \(cur && !playerBufferState\.userMuteIntent\) \{/);
+    assert.match(legacySource, /if \(playerBufferState\.userMuteIntent\) \{\/\/ MATTEO12SA: the user muted it/);
+    // Every mute/unmute of the script around a reload, and the recycled-video restore, go through the stamping helper.
+    assert.equal(legacySource.split('setMutedByScript(').length - 1, 8);
+    assert.match(legacySource, /function setMutedByScript\(video, muted\) \{\n\s*playerBufferState\.lastOwnVolumeChangeAt = Date\.now\(\);\n\s*video\.muted = muted;/);
+    assert.doesNotMatch(legacySource, /(cur|playerVideo)\.muted = false;/);
+    assert.match(legacySource, /playerVideo\.muted && !userIntendedMute && !playerBufferState\.userMuteIntent\)/);
+    // A pause right after the user's input is marked, and play clears it.
+    assert.match(legacySource, /playerBufferState\.userPausedByInput = notOurPause && Date\.now\(\) - playerBufferState\.lastUserInputAt <= UserInputWindowMs;/);
+    // Cleared on reload and on channel change too: a replaced <video> may never fire 'play'.
+    assert.equal(legacySource.split('playerBufferState.userPausedByInput = false;// MATTEO12SA').length - 1, 3);
+    assert.match(legacySource, /playerBufferState\.userPausedByInput = false;\/\/ MATTEO12SA/);
+    assert.equal(legacySource.split('trackUserInput();// MATTEO12SA').length, 2);
 });
 
 // 37.0.8: shapes observed on Twitch on 12 November 2026 that 37.0.7 let through.

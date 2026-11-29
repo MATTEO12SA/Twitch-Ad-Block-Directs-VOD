@@ -69,7 +69,7 @@ test('release metadata keeps the existing installation and main update URLs', ()
 test('live engine is upstream vaft 68.5.7 with only the documented changes', () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        'aed16854b7195cfad80eb6c211f824221a880119b585bb507b27a3949b075e8d');
+        '87609c5ccbf7491dd9bc0dc5eb4326e7ca66a0ca472618b220205ec85688532f');
     // No direct console call is left in the engine: everything is tagged.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     assert.ok(body.includes('${vaftLog.toString()}'));
@@ -492,6 +492,13 @@ test('dead player: error screen or empty video after our reload gets an error-re
     empty.clock.now += 1500; empty.check();
     assert.deepEqual(empty.reloads(), ['reload false,true,error-recovery']);
     // A loading video (data on the way) is not dead, and nor is an idle player in a hidden tab when Twitch sees it hidden.
+    // A video the user paused (pause right after their input) can hold no data either: never reloaded.
+    const paused = make(); paused.ourReload(); paused.video.readyState = 0; paused.video.buffered = { length: 0 }; paused.playerBufferState.userPausedByInput = true;
+    for (let s = 0; s < 30; s++) { paused.clock.now += 1000; paused.check(); }
+    assert.deepEqual(paused.reloads(), []);
+    // The error screen is acted on even then: the player is dead, not paused.
+    paused.page.gateText = '(Erreur 2000)'; paused.check(); paused.clock.now += 2100; paused.check();
+    assert.equal(paused.reloads().length, 1);
     const loading = make(); loading.ourReload(); loading.video.readyState = 1; loading.video.buffered = { length: 0 };
     const idle = make(); idle.ourReload(); idle.video.readyState = 0; idle.video.buffered = { length: 0 }; idle.page.hidden = true; idle.page.reported = false;
     for (const t of [loading, idle]) { for (let s = 0; s < 30; s++) { t.clock.now += 1000; t.check(); } assert.deepEqual(t.reloads(), []); }
@@ -599,8 +606,8 @@ test('client-side ad slots: twitch-maf-ad lines are removed, everything else is 
     assert.doesNotMatch(repaired, /maf-ad-odd/);
     assert.match(repaired, /CLASS="twitch-stream-source"/);
     // The marker is no longer an ad-break signifier (it never matched, ID comes first), and the logger knows it.
-    assert.doesNotMatch(legacySource, /scope\.AdSignifiers = \[[^\]]*twitch-maf-ad/);
-    assert.match(legacySource, /scope\.KnownNonAdSignifiers = \[[^\]]*'twitch-maf-ad'\]/);
+    assert.doesNotMatch(legacySource, /scope\.AdSignifiers = \[[^\]]*(twitch-maf-ad|EXT-X-DATERANGE)/);
+    assert.match(legacySource, /scope\.KnownNonAdSignifiers = \[[^\]]*'twitch-maf-ad', 'twitch-trigger'\]/);
     // Opt-out, or a playlist without the marker: returned as is.
     const off = make(false);
     assert.equal(off.run(playlist('\n'), { ChannelName: 'x', RemovedClientAdSlots: new Set() }), playlist('\n'));
@@ -614,6 +621,66 @@ test('client-side ad slots: twitch-maf-ad lines are removed, everything else is 
     assert.ok(legacySource.includes('${removeClientAdSlotMarkers.toString()}'));
     assert.ok(legacySource.includes('RemoveClientAdSlotMarkers = ${RemoveClientAdSlotMarkers};'));
     assert.ok(legacySource.includes("localStorage.getItem('matteo12sa_blockShrinkAds') === 'false'"));
+});
+
+// 38.0.7: a mute or a pause the user made is theirs; Twitch's own changes and the script's pre-mute are not.
+test('user input: a mute set by the user survives the next reload, a Twitch mute does not count', () => {
+    const block = legacySource.match(/\n    function trackUserInput\(\) \{\n[\s\S]*?\n    \}\n/)?.[0];
+    assert.ok(block, 'trackUserInput not found');
+    const clock = { now: 1000000 };
+    const handlers = {};
+    class HTMLVideoElement {}
+    const video = new HTMLVideoElement();
+    video.muted = false;
+    const playerBufferState = { lastUserInputAt: 0, lastOwnVolumeChangeAt: 0, userMuteIntent: false };
+    const context = vm.createContext({
+        Date: { now: () => clock.now }, HTMLVideoElement, playerBufferState,
+        document: { addEventListener: (type, fn) => { handlers[type] = fn; } },
+        getPlayerVideoElement: () => video, vaftLog: () => {}, UserInputWindowMs: 1500, playerForMonitoringBuffering: null
+    });
+    vm.runInContext(block + '\ntrackUserInput();', context);
+    const inPlayer = { closest: () => ({}) };
+    const outside = { closest: () => null };
+    const chat = { tagName: 'TEXTAREA', closest: () => null };
+    const mute = value => { video.muted = value; handlers.volumechange({ target: video }); };
+
+    // Twitch mutes on its own (no input): not the user's.
+    mute(true); assert.equal(playerBufferState.userMuteIntent, false);
+    // Click on the player's mute button, then the mute: the user's choice, until they unmute the same way.
+    mute(false); clock.now += 5000; handlers.pointerdown({ target: inPlayer }); clock.now += 200; mute(true);
+    assert.equal(playerBufferState.userMuteIntent, true);
+    clock.now += 60000; mute(false); assert.equal(playerBufferState.userMuteIntent, true, 'an unmute without input does not clear it');
+    handlers.keydown({ target: outside, key: 'm' }); mute(false); mute(true); mute(false);
+    assert.equal(playerBufferState.userMuteIntent, false, 'key "m" outside a text field counts');
+    // Typing in chat, a click elsewhere on the page, or the script's own pre-mute: not the user's mute.
+    clock.now += 10000; handlers.keydown({ target: chat, key: 'm' }); handlers.keydown({ target: outside, key: 'F12' }); handlers.keydown({ target: outside, key: 'm', ctrlKey: true }); handlers.pointerdown({ target: outside }); mute(true);
+    assert.equal(playerBufferState.userMuteIntent, false);
+    mute(false); handlers.pointerdown({ target: inPlayer }); playerBufferState.lastOwnVolumeChangeAt = clock.now; mute(true);
+    assert.equal(playerBufferState.userMuteIntent, false);
+    // The script's own unmute right after a click on the player is not the user's unmute either.
+    clock.now += 5000; handlers.pointerdown({ target: inPlayer }); mute(true); assert.equal(playerBufferState.userMuteIntent, true);
+    clock.now += 500; playerBufferState.lastOwnVolumeChangeAt = clock.now; mute(false);
+    assert.equal(playerBufferState.userMuteIntent, true, "the script's own unmute does not clear the user's mute");
+
+    // The hard reload only "recovers" a mute that is not the user's, and the 3 s restore respects it too.
+    assert.match(legacySource, /const shouldRecover = playerBufferState\.vaftEverUnmuted && RecoverFromSilentMute && !playerBufferState\.userMuteIntent;/);
+    assert.match(legacySource, /setMutedByScript\(v, true\);\/\/ MATTEO12SA/);
+    // An audible player at reload time clears a mute flag the script did not see being lifted.
+    assert.match(legacySource, /if \(wasInitiallyUnmuted\) playerBufferState\.userMuteIntent = false;\n\s*const shouldRecover/);
+    // Every unmute done by the script around a reload is stamped and skipped for a mute the user made meanwhile.
+    assert.match(legacySource, /if \(cur && !playerBufferState\.userMuteIntent\) \{/);
+    assert.match(legacySource, /if \(playerBufferState\.userMuteIntent\) \{\/\/ MATTEO12SA: the user muted it/);
+    // Every mute/unmute of the script around a reload, and the recycled-video restore, go through the stamping helper.
+    assert.equal(legacySource.split('setMutedByScript(').length - 1, 8);
+    assert.match(legacySource, /function setMutedByScript\(video, muted\) \{\n\s*playerBufferState\.lastOwnVolumeChangeAt = Date\.now\(\);\n\s*video\.muted = muted;/);
+    assert.doesNotMatch(legacySource, /(cur|playerVideo)\.muted = false;/);
+    assert.match(legacySource, /playerVideo\.muted && !userIntendedMute && !playerBufferState\.userMuteIntent\)/);
+    // A pause right after the user's input is marked, and play clears it.
+    assert.match(legacySource, /playerBufferState\.userPausedByInput = notOurPause && Date\.now\(\) - playerBufferState\.lastUserInputAt <= UserInputWindowMs;/);
+    // Cleared on reload and on channel change too: a replaced <video> may never fire 'play'.
+    assert.equal(legacySource.split('playerBufferState.userPausedByInput = false;// MATTEO12SA').length - 1, 3);
+    assert.match(legacySource, /playerBufferState\.userPausedByInput = false;\/\/ MATTEO12SA/);
+    assert.equal(legacySource.split('trackUserInput();// MATTEO12SA').length, 2);
 });
 
 // 37.0.8: shapes observed on Twitch on 12 November 2026 that 37.0.7 let through.

@@ -3,11 +3,15 @@
 ## Version 38.0.7 — 29 novembre 2026
 
 - Base : 38.0.6 (commit `9018032`). Ajouts : `removeClientAdSlotMarkers` (sérialisée dans le Worker, appelée à la sortie de `hookWorkerFetch` pour les flux suivis), option `RemoveClientAdSlotMarkers`, champ `RemovedClientAdSlots`, retour arrière `localStorage matteo12sa_blockShrinkAds = 'false'`. `EXT-X-DATERANGE:CLASS="twitch-maf-ad"` retiré de `AdSignifiers` (ne correspondait jamais) et ajouté aux classes connues du journal.
-- Corps du moteur : SHA-256 `aed16854b7195cfad80eb6c211f824221a880119b585bb507b27a3949b075e8d`.
+- Corps du moteur : SHA-256 `87609c5ccbf7491dd9bc0dc5eb4326e7ca66a0ca472618b220205ec85688532f`.
 - Nouveau test (échoue sur la 38.0.6) : ligne au format réel (ID d'abord, attributs `X-TTV-MAF-AD-*`), ordre inversé, fins de ligne LF et CRLF, classe voisine `twitch-maf-ad-preview` conservée, segments intacts, une ligne de console par annonce, valeur d'attribut illisible sans erreur, retour arrière, flux non suivi inchangé.
 - **98 tests Node réussis** et **128 scénarios natifs réussis**.
 - Essais réels (`outils-test-twitch\e2e-maf.cjs`, balise ajoutée dans les playlists d'un direct par le navigateur de test) : 38.0.7 retire la balise dès la première playlist (« Pub en incrustation empêchée »), direct normal. Sans script et avec 38.0.6, Twitch ne réagit pas à une balise aux valeurs inventées : l'effet visible n'est pas démontrable ainsi. Deux vraies annonces de Twitch ont été retirées pendant les essais ordinaires (`e2e-ux.cjs`), sans coupure.
 - Sans changement par rapport à la 38.0.6 : pub simulée, navigation, VOD avec vrai pré-roll, qualité 480p en arrière-plan, pause après une pub.
+- Puis, sur la même branche : `trackUserInput` (clic, glissement, molette sur le lecteur, ou touche du lecteur hors champ de texte : m, k, espace, flèches) ; `userMuteIntent` respecté par toutes les remises du son autour d'un rechargement (rattrapage de la coupure silencieuse, rétablissement à `canplay`, filet à 5,5 s, rétablissement à 3 s) ; `setMutedByScript` (horodatage `lastOwnVolumeChangeAt`) pour toutes les coupures et remises du son faites par le script, afin de ne pas prendre les changements de son du script pour ceux de la personne ; `userPausedByInput` exclu de la détection « lecteur vide » (pas la pause de démontage d'un rechargement, remis à zéro au rechargement et au changement de chaîne) ; un lecteur qui a le son au début d'un rechargement annule une coupure « de la personne » restée enregistrée ; `EXT-X-DATERANGE:CLASS="twitch-trigger"` retiré de `AdSignifiers`.
+- Deux tests de plus : saisie de la personne (vrai code avec événements simulés : coupure par Twitch ignorée, clic sur le lecteur et touche « m » pris en compte, frappe dans le chat, raccourci avec Ctrl, F12, clic ailleurs et changements du script ignorés) ; pause de la personne non relancée, écran d'erreur toujours traité. Ils échouent sur la version précédente.
+- **99 tests Node réussis** et **128 scénarios natifs réussis**.
+- Essai réel `son-coupe` (son coupé par le bouton du lecteur entre deux pubs) : 38.0.6 remet le son après la 2e pub ; 38.0.7 le garde coupé.
 
 ## Version 38.0.6 — 28 novembre 2026
 

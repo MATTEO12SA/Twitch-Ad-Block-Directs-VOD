@@ -2033,7 +2033,7 @@
         const pageKeys = [' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
         document.addEventListener('keydown', (e) => {
             const target = e.target;
-            const nothingFocused = target === document.body || target === document.documentElement || target === document;
+            const nothingFocused = target === document.body || target === document.documentElement;
             if (inPlayer(target) || (!isTextField(target) && !e.ctrlKey && !e.metaKey && !e.altKey
                 && (playerKeys.includes(e.key) || (nothingFocused && pageKeys.includes(e.key))))) {
                 playerBufferState.lastUserInputAt = Date.now();
@@ -3448,11 +3448,13 @@
     // It only matters when the decline below did not take, since a declined manager does not send it.
     function isPauseAdRequest(input, init) {
         try {
+            // Every page fetch passes here: a text test first, the address is parsed only for a likely pause ad.
             const isRequest = typeof Request === 'function' && input instanceof Request;
-            if (typeof input !== 'string' && !(input instanceof URL) && !isRequest) return false;
+            const href = typeof input === 'string' ? input : input instanceof URL ? input.href : isRequest ? input.url : '';
+            if (!href.includes('PAUSE_ADS')) return false;
             const method = init && init.method !== undefined ? init.method : isRequest ? input.method : 'GET';
             if (typeof method !== 'string' || method.toUpperCase() !== 'GET') return false;
-            const url = new URL(isRequest ? input.url : input, window.location.href);
+            const url = new URL(href, window.location.href);
             if (url.origin !== 'https://edge.ads.twitch.tv' || url.pathname !== '/ads' || url.username || url.password) return false;
             const formats = url.searchParams.getAll('afmt');
             return formats.length === 1 && formats[0] === 'PAUSE_ADS';
@@ -3481,10 +3483,11 @@
     // leaves, on live and VOD. The VOD pre-roll is asked by the player, not by this manager: the VOD module handles it.
     const DeclineReason = 'player_size';// a reason from Twitch's own list
     const FastAttempts = 240;// every 500 ms for 2 min (a cold cache can take ~20 s), then every 10 s
-    const registries = new Map();// registry name -> { req, scanned }: an extension can add a webpack registry of its own
+    // Registry name -> { req, scanned, waiting }, or null for a registry that cannot be used.
+    const registries = new Map();
     let manager = null;
     let attempts = 0;
-    let declines = 0;
+    let declinedOnce = false;
     let declineFailed = false;
 
     // webpack runs the callback of a pushed chunk with its require once it owns the array; before that the push is
@@ -3511,31 +3514,36 @@
     }
     // webpack does not say which modules already ran. Running the manager's module is safe once every module it
     // requires, directly or not, is registered; before that it would throw half-way and leave a broken module for
-    // Twitch's own code.
-    function dependenciesRegistered(req, id, seen) {
-        if (seen.has(id)) return true;
+    // Twitch's own code. Returns the first module that is missing (or unreadable), null when all are there.
+    function missingDependency(req, id, seen) {
+        if (seen.has(id)) return null;
         seen.add(id);
         const factory = Object.prototype.hasOwnProperty.call(req.m, id) ? req.m[id] : null;
-        if (typeof factory !== 'function') return false;
+        if (typeof factory !== 'function') return id;
         const source = Function.prototype.toString.call(factory);
         const name = requireParameter(source);
-        if (name === null) return false;
-        if (!name) return true;
+        if (name === null) return id;
+        if (!name) return null;
         // Module numbers only; the minifier writes round ones in e-notation (381e3 is module 381000).
         const calls = new RegExp('(?:^|[^\\w$.])' + name.replace(/\$/g, '\\$') + '\\(\\s*(\\d+(?:e\\d+)?)\\s*\\)', 'g');
         for (const call of source.matchAll(calls)) {
-            if (!dependenciesRegistered(req, String(Number(call[1])), seen)) return false;
+            const missing = missingDependency(req, String(Number(call[1])), seen);
+            if (missing !== null) return missing;
         }
-        return true;
+        return null;
     }
-    function findManager(req, scanned) {
+    function findManager({ req, scanned, waiting }) {
         for (const id of Object.keys(req.m)) {
             if (scanned.has(id)) continue;
-            let source;
-            try { source = Function.prototype.toString.call(req.m[id]); } catch { scanned.add(id); continue; }
+            let source = '';
+            try { source = Function.prototype.toString.call(req.m[id]); } catch {}
             // Both names: the component that calls startProcessingRequests does not hold the class.
             if (!source.includes('startProcessingRequests') || !source.includes('declineReason')) { scanned.add(id); continue; }
-            if (!dependenciesRegistered(req, id, new Set())) continue;// tried again on the next attempt
+            // Not checked again until the module that was missing last time is registered.
+            const missing = waiting.get(id);
+            if (missing !== undefined && !Object.prototype.hasOwnProperty.call(req.m, missing)) continue;
+            const stillMissing = missingDependency(req, id, new Set());
+            if (stillMissing !== null) { waiting.set(id, stillMissing); continue; }
             scanned.add(id);
             let exports;
             try { exports = req(id); } catch { continue; }
@@ -3549,23 +3557,27 @@
         }
         return null;
     }
+    // Every webpack registry of the page; one that throws (a wrapped push, a getter) must not stop the others.
+    function findInRegistries() {
+        for (const key of Object.keys(window)) {
+            if (!/^webpackChunk/.test(key) || registries.has(key)) continue;
+            try {
+                const queue = window[key];
+                const req = queue && typeof queue.push === 'function' ? getWebpackRequire(queue) : null;
+                if (req !== null) registries.set(key, req ? { req, scanned: new Set(), waiting: new Map() } : null);
+            } catch {}
+        }
+        for (const registry of registries.values()) {
+            let found = null;
+            try { found = registry && findManager(registry); } catch {}
+            if (found) return found;
+        }
+        return null;
+    }
     function declineDisplayAds() {
         if (!manager) {
             attempts++;
-            for (const key of Object.keys(window)) {
-                if (!/^webpackChunk/.test(key) || registries.has(key)) continue;
-                // One registry that throws (a wrapped push, a getter) must not stop the others.
-                try {
-                    const queue = window[key];
-                    const req = queue && typeof queue.push === 'function' ? getWebpackRequire(queue) : null;
-                    if (req !== null) registries.set(key, req ? { req, scanned: new Set() } : null);
-                } catch {}
-            }
-            for (const registry of registries.values()) {
-                if (!registry) continue;
-                try { manager = findManager(registry.req, registry.scanned); } catch {}
-                if (manager) break;
-            }
+            manager = findInRegistries();
             if (!manager) {
                 // Not found, or found but some module it needs never registered.
                 if (attempts === FastAttempts) log('Gestionnaire de pubs de Twitch introuvable ou pas prêt après 2 min, nouvel essai toutes les 10 s');
@@ -3580,7 +3592,8 @@
         if (!manager.declineReason) {
             declineFailed = true;
             log('Le refus des pubs fixes n\'a pas pris');
-        } else if (++declines === 1) {
+        } else if (!declinedOnce) {
+            declinedOnce = true;
             log('Pubs fixes refusées à la source (dont la pub à la pause)', true);
         } else {
             log('Pubs fixes refusées à nouveau (Twitch avait remis son gestionnaire à zéro)');

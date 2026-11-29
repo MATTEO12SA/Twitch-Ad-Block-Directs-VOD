@@ -12,7 +12,14 @@
   - le son est lu sur la vidéo du lecteur lui-même, y compris au rechargement de fin de pub. Avant, sur une VOD, une vidéo de pub séparée et pas encore masquée pouvait être prise pour le lecteur ;
   - quand le script rend le son à une vidéo recyclée par Twitch, cela ne masque plus pendant une seconde une coupure faite par toi sur le lecteur ;
   - Espace et les flèches ne comptent comme une action sur le lecteur que si rien d'autre n'a le focus : sur un bouton ou une liste hors du lecteur, ces touches agissent sur ce bouton. « m » et « k » comptent partout hors des champs de texte.
+- **Vidéo recyclée :** quand Twitch réutilise pour le lecteur une vidéo que le script avait masquée comme pub, le script ne lui rend plus le son si tu l'avais coupé (défaut hérité, trouvé à la relecture).
 - Rien d'autre ne change : flux de secours, qualité en arrière-plan, pub qui rétrécit le stream et filtre VOD identiques à la 38.0.7.
+- Validation : 104 tests Node, 132 scénarios natifs Chrome/Edge. Sur Twitch :
+  - en mettant en pause un direct, la 38.0.7 laisse partir la demande de pub à la pause et la 38.0.8 n'envoie plus aucune demande de pub, en direct comme en VOD ;
+  - le son coupé avec le bouton, le curseur du volume ou la touche « m » reste coupé après la pub suivante ;
+  - pub simulée, pré-roll VOD bloqué, changement de chaîne, qualité 480p en arrière-plan et VOD en pause dans un onglet caché se comportent comme en 38.0.7, sans erreur de page.
+  - Relecture `/code-review` et `/simplify` : les points trouvés sont corrigés.
+- Non couvert : le navigateur de test, sans compte, ne reçoit ni bannière ni vraie pub à la pause (Twitch lui répond « pas de pub »). Le test montre que les demandes ne partent plus, pas l'effet à l'écran.
 
 ## 38.0.7 — 29 novembre 2026
 

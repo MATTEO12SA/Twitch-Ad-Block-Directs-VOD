@@ -6,6 +6,9 @@ const crypto = require('node:crypto');
 const vm = require('node:vm');
 const { source, legacySource, vodSource, clientAdsSource, addonSource, makeAdUrl } = require('./helpers.cjs');
 
+// A top-level function of the live engine (4-space indent), as written in the script.
+const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '\\([^)]*\\) \\{\\n[\\s\\S]*?\\n    \\}\\n'))?.[0];
+
 function realm(href = 'https://www.twitch.tv/videos/123456789', framed = false) {
     const calls = [];
     function Xhr() {}
@@ -74,7 +77,7 @@ test('release metadata keeps the existing installation and main update URLs', ()
 test('live engine is upstream vaft 68.5.7 with only the documented changes', () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        'b1e33f5b97ba603770a798297a7468f5abab8414c4156b62c42871a72ab080ac');
+        'efaa7a86c1eceb6a00d019b99f8870d4cd6c072ceb2e707ab952bc893809e11c');
     // No direct console call is left in the engine: everything is tagged.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     assert.ok(body.includes('${vaftLog.toString()}'));
@@ -383,7 +386,6 @@ test('background quality: Twitch sees a visible page, the engine sees the real s
 
 // 38.0.6: recovery segments from an earlier break must never be replayed.
 test('recovery segments: fresh ones are replayed, old ones and an earlier break are not', () => {
-    const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '\\([^)]*\\) \\{\\n[\\s\\S]*?\\n    \\}\\n'))?.[0];
     const pieces = ['declareOptions', 'hasAdTags', 'stripAdSegments'].map(grab);
     assert.ok(pieces.every(Boolean), 'engine functions not found');
     const clock = { now: 1000000 };
@@ -571,7 +573,6 @@ test('worker code: page values are written as JSON strings', () => {
 
 // 38.0.7: the marker that starts the "stream shrinks into a corner" ad is removed from live playlists.
 test('client-side ad slots: twitch-maf-ad lines are removed, everything else is kept', () => {
-    const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '\\([^)]*\\) \\{\\n[\\s\\S]*?\\n    \\}\\n'))?.[0];
     const pieces = ['parseAttributes', 'removeClientAdSlotMarkers'].map(grab);
     assert.ok(pieces.every(Boolean), 'functions not found');
     const make = enabled => {
@@ -630,7 +631,6 @@ test('client-side ad slots: twitch-maf-ad lines are removed, everything else is 
 
 // 38.0.7: a mute or a pause the user made is theirs; Twitch's own changes and the script's pre-mute are not.
 test('user input: a mute set by the user survives the next reload, a Twitch mute does not count', () => {
-    const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '\\(\\) \\{\\n[\\s\\S]*?\\n    \\}\\n'))?.[0];
     const block = grab('trackUserInput');
     const ownVideo = grab('getOwnPlayerVideo');
     assert.ok(block && ownVideo, 'trackUserInput or getOwnPlayerVideo not found');

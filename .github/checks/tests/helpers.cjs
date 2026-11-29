@@ -6,7 +6,12 @@ const source = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'vaft.user
 const marker = '// VOD pre-roll:';
 const markerOffset = source.indexOf(marker);
 if (markerOffset === -1) throw new Error('VOD integration marker is missing');
-const vodSource = source.slice(source.indexOf('(() => {', markerOffset));
+// 38.0.8: the client-side ads module follows the VOD module.
+const clientAdsMarker = '// Client-side ads (MATTEO12SA';
+const clientAdsOffset = source.indexOf(clientAdsMarker);
+if (clientAdsOffset === -1) throw new Error('client-side ads marker is missing');
+const vodSource = source.slice(source.indexOf('(() => {', markerOffset), clientAdsOffset).trimEnd() + '\n';
+const clientAdsSource = source.slice(source.indexOf('(() => {', clientAdsOffset));
 const legacySource = source.slice(0, markerOffset).trim();
 const addonSource = fs.readFileSync(path.join(__dirname, 'fixtures', 'vod-addon-0.1.0.js'), 'utf8').replace(/\r\n/g, '\n');
 
@@ -22,4 +27,4 @@ function makeAdUrl(patch = {}) {
     return 'https://edge.ads.twitch.tv/2018-01-01/3p/ads?' + params;
 }
 
-module.exports = { source, legacySource, vodSource, addonSource, makeAdUrl };
+module.exports = { source, legacySource, vodSource, clientAdsSource, addonSource, makeAdUrl };

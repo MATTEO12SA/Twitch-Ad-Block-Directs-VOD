@@ -1,6 +1,19 @@
 # Validation et contribution
 
-## Version 38.0.7 — 29 novembre 2026
+## Version 38.0.8 — 29 novembre 2026
+
+- Base : 38.0.7 (commit `b96d6fa`). Nouveau module après le module VOD (marqueur `// Client-side ads (MATTEO12SA`) : enveloppe de `fetch` qui répond 204 vide à `GET edge.ads.twitch.tv/ads` de format `PAUSE_ADS` ; recherche du gestionnaire de pubs de Twitch dans les registres webpack de la page (classe aux méthodes statiques `startProcessingRequests` et `decline`, module lancé seulement quand tous les modules qu'il demande sont enregistrés), puis `decline('player_size', { sendEvent: false })`, vérifié toutes les 5 s. Retour arrière `localStorage matteo12sa_blockDisplayAds = 'false'`. `helpers.cjs` découpe désormais le fichier en trois parties.
+- Moteur : `getOwnPlayerVideo()` (vidéo du lecteur lui-même) pour la détection du son coupé et le début d'un rechargement « dur » ; la remise du son d'une vidéo recyclée n'horodate que la vidéo du lecteur et ne la remet pas si la personne l'a coupée ; Espace et flèches comptés seulement sans autre focus. Corps du moteur : SHA-256 `efaa7a86c1eceb6a00d019b99f8870d4cd6c072ceb2e707ab952bc893809e11c`.
+- Mesures préalables sur Twitch, sans script (`outils-test-twitch\probe-ad-manager.cjs`, `probe-pause-ad.cjs`, `probe-decline.cjs`) : la mise en pause d'un direct ou d'une VOD envoie `fetch edge.ads.twitch.tv/ads?afmt=PAUSE_ADS…` (Twitch répond 204 sans pub au navigateur de test) ; le gestionnaire est trouvé en 0,5 s pour 9 à 10 ms de calcul ; une fois refusé, cette demande ne part plus ; le pré-roll VOD (XHR `/2018-01-01/3p/ads`) part quand même, il reste au module VOD. webpack n'expose pas `req.c` : impossible de savoir quels modules ont déjà tourné, d'où le contrôle des dépendances.
+- **104 tests Node réussis** et **132 scénarios natifs réussis** (136 avec les groupes).
+- Essais réels (`outils-test-twitch\e2e-ux.cjs`, qui note maintenant chaque demande partie vers un serveur de pub ; nouveaux scénarios `son-touche`, `son-curseur`, `pause-direct`) :
+  - `pause-direct` : la 38.0.7 envoie `fetch /ads afmt=PAUSE_ADS` à la pause ; la 38.0.8 n'envoie aucune demande de pub, comme dans `vod` et `vod-pause-cachee` ;
+  - `son-touche`, `son-curseur`, `son-coupe` sur une chaîne qui démarre avec le son : coupé à 70 s, toujours coupé après la pub suivante. Sur une chaîne où le lecteur démarre déjà muet, l'essai ne prouve rien et a été refait ;
+  - `pub`, `navigation`, `qualite-480` : mêmes coupures d'environ 1 s autour du rechargement de fin de pub qu'en 38.0.7, qualité 480p tenue, aucune erreur de page ;
+  - la ligne « Pubs fixes refusées à la source » apparaît dans les 2 premières secondes de chaque essai.
+- Relecture `/code-review` (5 points, tous corrigés, dont la remise du son d'une vidéo recyclée malgré une coupure de la personne, défaut hérité) et `/simplify` :
+  - corrigé : test de texte avant l'analyse d'adresse dans `fetch`, module manquant mémorisé, recherche des registres dans sa propre fonction, extracteur de fonctions commun aux tests ;
+  - laissé : partager le style de console avec le module VOD, figé par un test ; déplacer les remises du son après rechargement vers `getOwnPlayerVideo`, qui modifierait la logique héritée de ryanbr ; lire `req.c`, absent chez Twitch.
 
 - Base : 38.0.6 (commit `9018032`). Ajouts : `removeClientAdSlotMarkers` (sérialisée dans le Worker, appelée à la sortie de `hookWorkerFetch` pour les flux suivis), option `RemoveClientAdSlotMarkers`, champ `RemovedClientAdSlots`, retour arrière `localStorage matteo12sa_blockShrinkAds = 'false'`. `EXT-X-DATERANGE:CLASS="twitch-maf-ad"` retiré de `AdSignifiers` (ne correspondait jamais) et ajouté aux classes connues du journal.
 - Corps du moteur : SHA-256 `87609c5ccbf7491dd9bc0dc5eb4326e7ca66a0ca472618b220205ec85688532f`.
@@ -159,12 +172,13 @@ npm run test:browser
 
 Sous Windows, la suite utilise Chrome et Edge s'ils sont présents aux emplacements standards. Sinon, elle utilise le Chromium fourni par Playwright, à installer avec `npx playwright install chromium`. Un navigateur précis peut être choisi avec la variable d'environnement `VAFT_TEST_EXECUTABLE`. `VAFT_TEST_NODE_MODULES` permet d'utiliser une installation existante de Playwright.
 
-La sortie Node compte aussi les tests parents. Avec Chrome et Edge et les deux placements, **116 tests** correspondent à **112 scénarios et 4 groupes**.
+La sortie Node compte aussi les tests parents. Avec Chrome et Edge et les deux placements, **136 tests** correspondent à **132 scénarios et 4 groupes** (38.0.8).
 
 ## Ce qui est testé
 
 - Ciblage de la requête XHR GET VAST 3 de pré-roll ou mid-roll pour la VOD actuellement affichée.
-- Passage inchangé des directs, autres placements, bannières, requêtes `fetch /ads`, autres domaines, autres formats et données ambiguës ou invalides.
+- Passage inchangé des directs, autres placements, bannières, requêtes `fetch /ads` autres que la pub à la pause, autres domaines, autres formats et données ambiguës ou invalides.
+- Depuis la 38.0.8 : réponse 204 vide, sans requête, à la demande `fetch GET edge.ads.twitch.tv/ads` de format `PAUSE_ADS` (chaîne, `URL` ou `Request`) ; passage inchangé des autres méthodes, formats, chemins et domaines ; refus du gestionnaire de pubs de Twitch dans un registre webpack simulé (module lancé seulement quand ses dépendances sont là, refus de Twitch conservé, refus refait après remise à zéro, registre d'extension qui plante sans effet, rythme ralenti après 2 minutes) ; retour arrière, autres origines, cadres et double installation.
 - Réponse XML vide, statut 200, événements natifs, en-têtes personnalisés et type de réponse `document`.
 - Annulation avant et après l'envoi, réutilisation d'un XHR, appels synchrones et arguments de la méthode native `open`.
 - Navigation VOD → direct → VOD sans rechargement.

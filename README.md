@@ -1,6 +1,6 @@
 # Twitch Ad Block Directs & VOD
 
-**Par MATTEO12SA · Pour Violentmonkey · Version 38.0.7**
+**Par MATTEO12SA · Pour Violentmonkey · Version 38.0.8**
 
 Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtrer certains formats publicitaires vidéo avant et pendant les rediffusions.
 
@@ -11,7 +11,7 @@ Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtr
 1. Installer [Violentmonkey](https://violentmonkey.github.io/get-it/).
 2. Garder une seule version de VAFT active. Désactiver les anciens scripts TwitchAdSolutions et l'ancien complément **VOD VAST - test** s'il est encore installé.
 3. Cliquer sur **Installer ou mettre à jour le script**, puis confirmer dans Violentmonkey.
-4. Vérifier la version **38.0.7**, puis recharger Twitch.
+4. Vérifier la version **38.0.8**, puis recharger Twitch.
 
 Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'entrée existante **TwitchAD VAFT MATTEO12SA**, remplacer l'ancien code, enregistrer puis recharger Twitch. Le nom et le namespace restent identiques pour conserver cette entrée lors des mises à jour.
 
@@ -23,8 +23,9 @@ Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'e
 - **Onglet en arrière-plan :** Twitch baisse la qualité d'un direct dont l'onglet est caché (360p après environ une minute). Depuis la 38.0.6, le script l'en empêche : la qualité reste celle choisie. Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_backgroundQuality', 'false')` dans la console, puis recharger.
 - **Rediffusions et highlights :** filtrage ciblé des demandes VAST 3 de pré-roll et de mid-roll, sans bandeau supplémentaire. Depuis la 37.0.8, il s'applique aussi aux highlights et aux rediffusions lancées sur la page d'une chaîne.
 - **Pub qui rétrécit le stream :** depuis la 38.0.7, l'annonce que Twitch glisse dans la playlist pour réduire le stream dans un coin à côté d'une pub est retirée avant d'arriver au lecteur. Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_blockShrinkAds', 'false')` dans la console, puis recharger.
-- **Son coupé :** depuis la 38.0.7, si tu coupes le son avec le lecteur, il reste coupé après les pubs.
-- **Limites :** les autres formats et les publicités fixes affichées à la pause ne sont pas ciblés par l'ajout VOD. Certaines publicités peuvent encore passer.
+- **Pubs fixes et pub à la pause :** depuis la 38.0.8, le gestionnaire de pubs de la page Twitch est réglé pour refuser les pubs fixes (dont celle qui s'affiche quand on met en pause un direct ou une VOD), avec l'interrupteur que Twitch utilise pour ses abonnés Turbo. Si ce refus ne prend plus, la demande de pub à la pause reçoit quand même une réponse « pas de pub ». Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_blockDisplayAds', 'false')` dans la console, puis recharger.
+- **Son coupé :** depuis la 38.0.7, si tu coupes le son avec le lecteur (bouton, curseur ou touche « m »), il reste coupé après les pubs.
+- **Limites :** les autres formats publicitaires ne sont pas ciblés. Certaines publicités peuvent encore passer.
 
 Depuis la 38.0.2, le moteur des directs est nouveau ; le filtre VOD de la 37.0.8 est inchangé. Le script a été essayé sur Twitch : directs avec coupures simulées, VOD, highlights, et cohabitation avec TwitchNoSub. **Restent à confirmer à l'usage : les chaînes en 1440p, les longues sessions, et pour les VOD le blocage d'une vraie coupure mid-roll.** [Détails de validation](.github/checks/README.md).
 
@@ -32,7 +33,7 @@ Depuis la 38.0.2, le moteur des directs est nouveau ; le filtre VOD de la 37.0.8
 
 Les lignes du script commencent par une balise violette **MATTEO12SA**, pour les repérer parmi celles de Twitch.
 
-- **Par défaut**, seules les lignes utiles s'affichent : version chargée, pub détectée, pub bloquée, fin de la pub, rechargement du lecteur, pub VOD bloquée, pub en incrustation empêchée, et les problèmes.
+- **Par défaut**, seules les lignes utiles s'affichent : version chargée, pub détectée, pub bloquée, fin de la pub, rechargement du lecteur, pub VOD bloquée, pub en incrustation empêchée, pubs fixes refusées à la source, pub à la pause bloquée, et les problèmes.
 - **Démarrage tardif :** si le script démarre après le lecteur de Twitch, il recharge le lecteur, puis la page si nécessaire (une fois au plus toutes les 10 minutes par onglet), et l'annonce en orange.
 - **Journal détaillé :** taper `matteo12saDebug()` dans la console. `matteo12saDebug(false)` revient au mode court. Le choix est conservé.
 
@@ -44,4 +45,4 @@ Pour [signaler un problème](https://github.com/MATTEO12SA/Twitch-Ad-Block-Direc
 
 ## Crédits
 
-Projet indépendant fondé sur [TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) et, depuis la 38.0.0, sur le moteur des directs de son fork [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) (licence MIT), avec un ajout pour les VOD. Certaines corrections reprennent l'approche du fork [Helli24/TwitchAdSolutions](https://github.com/Helli24/TwitchAdSolutions) (licence MIT) ; elles sont signalées dans le journal des versions. [Crédits d'origine](https://github.com/cleanlock/VideoAdBlockForTwitch#credits) · [Licence MIT](LICENSE).
+Projet indépendant fondé sur [TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) et, depuis la 38.0.0, sur le moteur des directs de son fork [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) (licence MIT), avec un ajout pour les VOD. Certaines corrections reprennent l'approche du fork [Helli24/TwitchAdSolutions](https://github.com/Helli24/TwitchAdSolutions) (licence MIT), et le refus des pubs fixes celle de [scamorza/TwitchAdBlock](https://github.com/scamorza/TwitchAdBlock) et [0rpi/twitch-adblock-userscript](https://github.com/0rpi/twitch-adblock-userscript) (licence MIT) ; elles sont signalées dans le journal des versions. [Crédits d'origine](https://github.com/cleanlock/VideoAdBlockForTwitch#credits) · [Licence MIT](LICENSE).

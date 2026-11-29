@@ -1,5 +1,14 @@
 # Validation et contribution
 
+## Version 38.0.7 — 29 novembre 2026
+
+- Base : 38.0.6 (commit `9018032`). Ajouts : `removeClientAdSlotMarkers` (sérialisée dans le Worker, appelée à la sortie de `hookWorkerFetch` pour les flux suivis), option `RemoveClientAdSlotMarkers`, champ `RemovedClientAdSlots`, retour arrière `localStorage matteo12sa_blockShrinkAds = 'false'`. `EXT-X-DATERANGE:CLASS="twitch-maf-ad"` retiré de `AdSignifiers` (ne correspondait jamais) et ajouté aux classes connues du journal.
+- Corps du moteur : SHA-256 `aed16854b7195cfad80eb6c211f824221a880119b585bb507b27a3949b075e8d`.
+- Nouveau test (échoue sur la 38.0.6) : ligne au format réel (ID d'abord, attributs `X-TTV-MAF-AD-*`), ordre inversé, fins de ligne LF et CRLF, classe voisine `twitch-maf-ad-preview` conservée, segments intacts, une ligne de console par annonce, valeur d'attribut illisible sans erreur, retour arrière, flux non suivi inchangé.
+- **98 tests Node réussis** et **128 scénarios natifs réussis**.
+- Essais réels (`outils-test-twitch\e2e-maf.cjs`, balise ajoutée dans les playlists d'un direct par le navigateur de test) : 38.0.7 retire la balise dès la première playlist (« Pub en incrustation empêchée »), direct normal. Sans script et avec 38.0.6, Twitch ne réagit pas à une balise aux valeurs inventées : l'effet visible n'est pas démontrable ainsi. Deux vraies annonces de Twitch ont été retirées pendant les essais ordinaires (`e2e-ux.cjs`), sans coupure.
+- Sans changement par rapport à la 38.0.6 : pub simulée, navigation, VOD avec vrai pré-roll, qualité 480p en arrière-plan, pause après une pub.
+
 ## Version 38.0.6 — 28 novembre 2026
 
 - Base : 38.0.5 (commit `28491b4`). Ajouts : `isPageHidden`, `keepPageVisibleForTwitch` (propriétés `hidden`, `webkitHidden`, `visibilityState`, `webkitVisibilityState` du document toujours « visibles » pour Twitch, aucun événement bloqué), `RecoverySegmentsAt` et `RecoverySegmentsMaxAgeMs` (30 s), vidage de la réserve en fin de coupure, contrôle d'image figée suspendu dans un onglet caché, temps écoulé déduit du saut de position. Puis, après comparaison avec les autres projets : `checkDeadPlayer` et le type de rechargement `error-recovery` (agit aussi sur un lecteur « en pause », nouvelle instance et nouveau jeton ; code d'erreur lu dans `[data-a-target="player-overlay-content-gate"]` entre parenthèses, quelle que soit la langue), recherche du flux de secours après rechargement depuis le début de la liste (`PlayerReloadMinimalRequestsPlayerIndex` retiré) et jamais d'épinglage d'un flux avec pubs, valeurs du Worker écrites avec `JSON.stringify`, `workerCrashReloads` (2 par 5 minutes), tick de secours armé au début de `monitorPlayerBuffering`, gardes `RESOLUTION` et `cachedVariantUrl`.

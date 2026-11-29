@@ -1,6 +1,6 @@
 # Twitch Ad Block Directs & VOD
 
-**Par MATTEO12SA · Pour Violentmonkey · Version 38.0.6**
+**Par MATTEO12SA · Pour Violentmonkey · Version 38.0.7**
 
 Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtrer certains formats publicitaires vidéo avant et pendant les rediffusions.
 
@@ -11,7 +11,7 @@ Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtr
 1. Installer [Violentmonkey](https://violentmonkey.github.io/get-it/).
 2. Garder une seule version de VAFT active. Désactiver les anciens scripts TwitchAdSolutions et l'ancien complément **VOD VAST - test** s'il est encore installé.
 3. Cliquer sur **Installer ou mettre à jour le script**, puis confirmer dans Violentmonkey.
-4. Vérifier la version **38.0.6**, puis recharger Twitch.
+4. Vérifier la version **38.0.7**, puis recharger Twitch.
 
 Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'entrée existante **TwitchAD VAFT MATTEO12SA**, remplacer l'ancien code, enregistrer puis recharger Twitch. Le nom et le namespace restent identiques pour conserver cette entrée lors des mises à jour.
 
@@ -22,6 +22,7 @@ Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'e
 - **Directs :** moteur vaft 68.5.7 du fork [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions), repris avec des corrections documentées dans le [journal des versions](.github/CHANGELOG.md) et le bandeau « Pub bloquée ». Il cherche d'abord un flux de secours en qualité source et garde le 360p en dernier recours.
 - **Onglet en arrière-plan :** Twitch baisse la qualité d'un direct dont l'onglet est caché (360p après environ une minute). Depuis la 38.0.6, le script l'en empêche : la qualité reste celle choisie. Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_backgroundQuality', 'false')` dans la console, puis recharger.
 - **Rediffusions et highlights :** filtrage ciblé des demandes VAST 3 de pré-roll et de mid-roll, sans bandeau supplémentaire. Depuis la 37.0.8, il s'applique aussi aux highlights et aux rediffusions lancées sur la page d'une chaîne.
+- **Pub qui rétrécit le stream :** depuis la 38.0.7, l'annonce que Twitch glisse dans la playlist pour réduire le stream dans un coin à côté d'une pub est retirée avant d'arriver au lecteur. Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_blockShrinkAds', 'false')` dans la console, puis recharger.
 - **Limites :** les autres formats et les publicités fixes affichées à la pause ne sont pas ciblés par l'ajout VOD. Certaines publicités peuvent encore passer.
 
 Depuis la 38.0.2, le moteur des directs est nouveau ; le filtre VOD de la 37.0.8 est inchangé. Le script a été essayé sur Twitch : directs avec coupures simulées, VOD, highlights, et cohabitation avec TwitchNoSub. **Restent à confirmer à l'usage : les chaînes en 1440p, les longues sessions, et pour les VOD le blocage d'une vraie coupure mid-roll.** [Détails de validation](.github/checks/README.md).
@@ -30,7 +31,7 @@ Depuis la 38.0.2, le moteur des directs est nouveau ; le filtre VOD de la 37.0.8
 
 Les lignes du script commencent par une balise violette **MATTEO12SA**, pour les repérer parmi celles de Twitch.
 
-- **Par défaut**, seules les lignes utiles s'affichent : version chargée, pub détectée, pub bloquée, fin de la pub, rechargement du lecteur, pub VOD bloquée, et les problèmes.
+- **Par défaut**, seules les lignes utiles s'affichent : version chargée, pub détectée, pub bloquée, fin de la pub, rechargement du lecteur, pub VOD bloquée, pub en incrustation empêchée, et les problèmes.
 - **Démarrage tardif :** si le script démarre après le lecteur de Twitch, il recharge le lecteur, puis la page si nécessaire (une fois au plus toutes les 10 minutes par onglet), et l'annonce en orange.
 - **Journal détaillé :** taper `matteo12saDebug()` dans la console. `matteo12saDebug(false)` revient au mode court. Le choix est conservé.
 

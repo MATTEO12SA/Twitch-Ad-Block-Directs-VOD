@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAD VAFT MATTEO12SA
 // @namespace    https://github.com/MATTEO12SA/twitch-vaft-violentmonkey
-// @version      38.0.6
+// @version      38.0.7
 // @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions) et filtre les pré-rolls et mid-rolls VOD VAST pris en charge.
 // @updateURL    https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
@@ -51,7 +51,7 @@
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 93;// Used to prevent conflicts with outdated versions of the scripts
-    const MATTEO12SA_VERSION = '38.0.6';// MATTEO12SA: shown in the console; a test keeps it equal to @version
+    const MATTEO12SA_VERSION = '38.0.7';// MATTEO12SA: shown in the console; a test keeps it equal to @version
     vaftLog('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (window.top === window.self) vaftLog('Twitch Ad Block ' + MATTEO12SA_VERSION + ' chargé', 'info');
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -82,11 +82,12 @@
         // prefixed so we don't re-introduce the PR #120 false-positive from bare
         // 'stitched' substring match. The specific twitch-stitched-ad DATERANGE
         // marker is a subset of this prefix.
-        scope.AdSignifiers = ['stitched-ad', 'EXT-X-CUE-OUT', 'twitch-stitched', 'EXT-X-DATERANGE:CLASS="twitch-maf-ad"', 'EXT-X-DATERANGE:CLASS="twitch-trigger"'];
+        // MATTEO12SA: twitch-maf-ad is not an ad break and is no longer listed here, see removeClientAdSlotMarkers.
+        scope.AdSignifiers = ['stitched-ad', 'EXT-X-CUE-OUT', 'twitch-stitched', 'EXT-X-DATERANGE:CLASS="twitch-trigger"'];
         // DATERANGE classes confirmed as session/source metadata over weeks of field
         // observation — surface as "candidates" otherwise. Filtered out by the candidate
         // logger so the diagnostic stays focused on genuinely new markers.
-        scope.KnownNonAdSignifiers = ['twitch-session', 'twitch-stream-source', 'twitch-ad-quartile', 'twitch-assignment'];
+        scope.KnownNonAdSignifiers = ['twitch-session', 'twitch-stream-source', 'twitch-ad-quartile', 'twitch-assignment', 'twitch-maf-ad'];// MATTEO12SA: twitch-maf-ad, see removeClientAdSlotMarkers
         scope.AdSegmentURLPatterns = ['/adsquared/', '/_404/', '/processing'];
         // Precompiled regexes shared across the stripAdSegments hot path. Declared
         // here (serialized into the worker blob with declareOptions) so literals
@@ -149,6 +150,7 @@
         scope.AllSegmentsAreAdSegments = false;
         scope.StreamInfoMaxAgeMs = 30 * 60 * 1000;
         scope.RecoverySegmentsMaxAgeMs = 30 * 1000;// MATTEO12SA: older recovery segments are not replayed, see stripAdSegments
+        scope.RemoveClientAdSlotMarkers = true;// MATTEO12SA: drop Twitch's twitch-maf-ad markers, see removeClientAdSlotMarkers
     }
     function pruneStreamInfos() {
         const now = Date.now();
@@ -188,6 +190,7 @@
             Urls: Object.create(null),// xxx.m3u8 -> { Resolution: "284x160", FrameRate: 30.0 }
             ResolutionList: [],
             RequestedAds: new Set(),
+            RemovedClientAdSlots: new Set(),// MATTEO12SA: twitch-maf-ad slot IDs already reported, see removeClientAdSlotMarkers
             // Modified m3u8 state
             ModifiedM3U8: null,
             IsUsingModifiedM3U8: false,
@@ -415,6 +418,7 @@
                     const pendingFetchRequests = new Map();
                     ${vaftLog.toString()}
                     ${hasAdTags.toString()}
+                    ${removeClientAdSlotMarkers.toString()}
                     ${getMatchedAdSignifiers.toString()}
                     ${stripAdSegments.toString()}
                     ${videoCodecFamily.toString()}
@@ -445,6 +449,7 @@
                     FastAutoplayFirstTry = ${FastAutoplayFirstTry};
                     BackupSwapFirst = ${BackupSwapFirst};
                     SoftReloadNoStrip = ${SoftReloadNoStrip};
+                    RemoveClientAdSlotMarkers = ${RemoveClientAdSlotMarkers};
                     ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
                     GQLDeviceID = ${GQLDeviceID ? JSON.stringify(GQLDeviceID) : null};
                     AuthorizationHeader = ${AuthorizationHeader ? JSON.stringify(AuthorizationHeader) : undefined};
@@ -651,7 +656,8 @@
                     return new Promise(function(resolve, reject) {
                         const processAfter = async function(response) {
                             if (response.status === 200) {
-                                resolve(new Response(await processM3U8(url, await response.text(), realFetch)));
+                                // MATTEO12SA: removeClientAdSlotMarkers acts on tracked (live) streams only, the same test processM3U8 makes.
+                                resolve(new Response(removeClientAdSlotMarkers(await processM3U8(url, await response.text(), realFetch), StreamInfosByUrl[url])));
                             } else {
                                 resolve(response);
                             }
@@ -821,6 +827,39 @@
             return newServerTime ? encodingsM3u8.replace(/(#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE=")[^"]+(")/, `$1${newServerTime}$2`) : encodingsM3u8;
         }
         return newServerTime ? encodingsM3u8.replace(/(SERVER-TIME=")[0-9.]+"/, `SERVER-TIME="${newServerTime}"`) : encodingsM3u8;
+    }
+    // MATTEO12SA: client-side ad slots. On a live stream Twitch announces some ads with an
+    // #EXT-X-DATERANGE line of CLASS "twitch-maf-ad" (ID first, then CLASS, PLANNED-DURATION and
+    // X-TTV-MAF-AD-* attributes). The live video goes on, and the page answers the marker with an ad
+    // played beside it: the stream shrinks into a corner next to the ad ("squeezeback"). Upstream
+    // listed 'EXT-X-DATERANGE:CLASS="twitch-maf-ad"' as an ad signifier, which never matches because
+    // ID comes first, and did nothing else with it. The line is now removed from every live media
+    // playlist before it reaches the player, reading CLASS as an attribute so the order does not
+    // matter; segments are untouched, so there is no backup switch and no quality change. Same
+    // approach as GosuDRM/TTV-AB 28.0.0, Purple Adblock and rrro0orrr/TwitchAdSolutions.
+    // Opt-out: localStorage 'matteo12sa_blockShrinkAds' = 'false'. Serialized into the worker.
+    function removeClientAdSlotMarkers(textStr, streamInfo) {
+        if (!RemoveClientAdSlotMarkers || !streamInfo || !textStr.includes('twitch-maf-ad')) {
+            return textStr;
+        }
+        // Plain text tests on the attribute list: nothing here can throw on an odd value, and other DATERANGE
+        // lines (session, stream source...) are left without being parsed.
+        return textStr.replace(/^#EXT-X-DATERANGE:([^\r\n]*)(?:\r?\n|$)/gm, (line, attributeText) => {
+            if (!/(?:^|,)CLASS="twitch-maf-ad"(?:,|$)/.test(attributeText)) {
+                return line;
+            }
+            const slotId = ((/(?:^|,)ID="([^"]*)"/.exec(attributeText) || /(?:^|,)START-DATE="([^"]*)"/.exec(attributeText) || [])[1]) || '';
+            if (!streamInfo.RemovedClientAdSlots.has(slotId)) {
+                streamInfo.RemovedClientAdSlots.add(slotId);
+                if (streamInfo.RemovedClientAdSlots.size > 50) {
+                    streamInfo.RemovedClientAdSlots.delete(streamInfo.RemovedClientAdSlots.values().next().value);
+                }
+                const planned = Number((/(?:^|,)PLANNED-DURATION=([0-9.]+)/.exec(attributeText) || [])[1]);
+                vaftLog('[AD DEBUG] Client-side ad slot marker removed (' + slotId + (Number.isFinite(planned) && planned > 0 ? ', planned ' + Math.round(planned) + 's' : '') + ') on ' + streamInfo.ChannelName);
+                vaftLog('Pub en incrustation empêchée sur ' + streamInfo.ChannelName + ' (le stream garde sa taille)', 'ok');
+            }
+            return '';
+        });
     }
     function hasAdTags(textStr) {
         return AdSignifiers.some((s) => s && textStr.includes(s));
@@ -3160,6 +3199,10 @@
         if (lsRecoverFromSilentMute === 'false') {
             RecoverFromSilentMute = false;
             vaftLog('[AD DEBUG] RecoverFromSilentMute disabled via localStorage — hard-reload backstop respects already-muted state, mid-session manual mutes preserved across reloads');
+        }
+        if (localStorage.getItem('matteo12sa_blockShrinkAds') === 'false') {// MATTEO12SA
+            RemoveClientAdSlotMarkers = false;
+            vaftLog('[AD DEBUG] Client-side ad slot markers kept via localStorage — Twitch may shrink the stream for an ad');
         }
         const lsSoftReloadNoStrip = localStorage.getItem('twitchAdSolutions_softReloadNoStrip');
         if (lsSoftReloadNoStrip === 'false') {

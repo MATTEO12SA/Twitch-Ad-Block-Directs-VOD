@@ -23,7 +23,7 @@ test('release metadata keeps the existing installation and main update URLs', ()
     const metadata = name => source.match(new RegExp('^// @' + name + '\\s+(.+)$', 'm'))?.[1].trim();
     assert.equal(metadata('name'), 'TwitchAD VAFT MATTEO12SA');
     assert.equal(metadata('namespace'), 'https://github.com/MATTEO12SA/twitch-vaft-violentmonkey');
-    assert.equal(metadata('version'), '38.0.6');
+    assert.equal(metadata('version'), '38.0.7');
     // The version printed in the console must follow the published one.
     assert.equal(source.match(/const MATTEO12SA_VERSION = '([^']+)';/)?.[1], metadata('version'));
     assert.equal(metadata('updateURL'), 'https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js');
@@ -62,11 +62,14 @@ test('release metadata keeps the existing installation and main update URLs', ()
 //      'error-recovery' reload that also works on a player that looks paused; right after a reload the single
 //      backup probe starts at the head of the order and an ad-laden commit is never pinned (xBandaku 68.5.44,
 //      rrro0orrr 68.5.48); page values written into the worker code are JSON strings; worker-crash reloads are
-//      limited to two per 5 minutes; the buffer monitor arms its next tick first; two master-playlist guards.
+//      limited to two per 5 minutes; the buffer monitor arms its next tick first; two master-playlist guards;
+//  11. 38.0.7: live media playlists lose their #EXT-X-DATERANGE lines of CLASS "twitch-maf-ad" (read as an
+//      attribute, so with ID first as Twitch writes it), which start the ad that shrinks the stream into a corner
+//      (approach of GosuDRM/TTV-AB 28.0.0, Purple Adblock and rrro0orrr/TwitchAdSolutions).
 test('live engine is upstream vaft 68.5.7 with only the documented changes', () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        '7084f3e7b6013c76493d8f37b4d154588c78dea3ab6dc5db91757a8ea236a478');
+        'aed16854b7195cfad80eb6c211f824221a880119b585bb507b27a3949b075e8d');
     // No direct console call is left in the engine: everything is tagged.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     assert.ok(body.includes('${vaftLog.toString()}'));
@@ -552,6 +555,65 @@ test('worker code: page values are written as JSON strings', () => {
     assert.equal(empty.ForceAccessTokenPlayerType, 'popout');
     assert.equal(empty.GQLDeviceID, null);
     assert.equal(empty.AuthorizationHeader, undefined);
+});
+
+// 38.0.7: the marker that starts the "stream shrinks into a corner" ad is removed from live playlists.
+test('client-side ad slots: twitch-maf-ad lines are removed, everything else is kept', () => {
+    const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '\\([^)]*\\) \\{\\n[\\s\\S]*?\\n    \\}\\n'))?.[0];
+    const pieces = ['parseAttributes', 'removeClientAdSlotMarkers'].map(grab);
+    assert.ok(pieces.every(Boolean), 'functions not found');
+    const make = enabled => {
+        const logs = [];
+        const context = vm.createContext({ RemoveClientAdSlotMarkers: enabled, Number, String, Set, Math, JSON, Object,
+            vaftLog: (text, level) => logs.push((level || 'debug') + ': ' + text) });
+        vm.runInContext(pieces.join('\n'), context);
+        return { logs, run: (text, info) => vm.runInContext('removeClientAdSlotMarkers', context)(text, info) };
+    };
+    // Shape of the real line (ID first, X-TTV-MAF-AD-* attributes), values made up.
+    const maf = (id, cls = 'twitch-maf-ad') => '#EXT-X-DATERANGE:ID="' + id + '",CLASS="' + cls + '",START-DATE="2026-11-29T12:00:00.000Z",PLANNED-DURATION=60.000,END-ON-NEXT=YES,X-TTV-MAF-AD-PRIMARY-POD="6",X-TTV-MAF-AD-DECISION="QUJD=="';
+    const playlist = eol => ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:100',
+        '#EXT-X-DATERANGE:ID="source-1",CLASS="twitch-stream-source",START-DATE="2026-11-29T11:00:00.000Z",END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="live"',
+        maf('maf-ad-1'), '#EXT-X-DATERANGE:CLASS="twitch-maf-ad",ID="maf-ad-reordered",START-DATE="2026-11-29T12:00:01.000Z"',
+        maf('maf-ad-like', 'twitch-maf-ad-preview'),
+        '#EXTINF:2.000,live', 'https://cdn.example/seg-100.ts', '#EXTINF:2.000,live', 'https://cdn.example/seg-101.ts', maf('maf-ad-2')].join(eol);
+
+    for (const eol of ['\n', '\r\n']) {
+        const t = make(true);
+        const info = { ChannelName: 'somechannel', RemovedClientAdSlots: new Set() };
+        const out = t.run(playlist(eol), info);
+        assert.doesNotMatch(out, /CLASS="twitch-maf-ad"/);
+        assert.match(out, /twitch-maf-ad-preview/, 'a lookalike class is kept');
+        assert.match(out, /twitch-stream-source/);
+        assert.equal(out.split(eol).filter(l => l.startsWith('#EXTINF')).length, 2, 'segments untouched');
+        assert.ok(out.endsWith('seg-101.ts' + eol) || out.endsWith('seg-101.ts'), 'last line removed cleanly');
+        assert.doesNotMatch(out, new RegExp(eol === '\n' ? '\\n\\n' : '\\r\\n\\r\\n'), 'no blank line left behind');
+        // One console line per slot, also when the same playlist comes back on the next poll.
+        t.run(playlist(eol), info);
+        assert.equal(t.logs.filter(l => l.startsWith('ok: Pub en incrustation empêchée sur somechannel')).length, 3);
+        assert.ok(t.logs.some(l => /maf-ad-1, planned 60s/.test(l)));
+    }
+    // A value parseAttributes cannot read (invalid JSON escape) must not throw: the marker still goes, the rest stays.
+    const broken = ['#EXTM3U', '#EXT-X-DATERANGE:ID="odd",CLASS="twitch-stream-source",X-ODD="a\\qb"',
+        '#EXT-X-DATERANGE:ID="maf-ad-odd",CLASS="twitch-maf-ad",X-TTV-MAF-AD-ODD="c\\qd"', '#EXTINF:2.000,live', 'https://cdn.example/x.ts'].join('\n');
+    const repaired = make(true).run(broken, { ChannelName: 'x', RemovedClientAdSlots: new Set() });
+    assert.doesNotMatch(repaired, /maf-ad-odd/);
+    assert.match(repaired, /CLASS="twitch-stream-source"/);
+    // The marker is no longer an ad-break signifier (it never matched, ID comes first), and the logger knows it.
+    assert.doesNotMatch(legacySource, /scope\.AdSignifiers = \[[^\]]*twitch-maf-ad/);
+    assert.match(legacySource, /scope\.KnownNonAdSignifiers = \[[^\]]*'twitch-maf-ad'\]/);
+    // Opt-out, or a playlist without the marker: returned as is.
+    const off = make(false);
+    assert.equal(off.run(playlist('\n'), { ChannelName: 'x', RemovedClientAdSlots: new Set() }), playlist('\n'));
+    const plain = '#EXTM3U\n#EXTINF:2.000,live\nhttps://cdn.example/a.ts';
+    assert.equal(make(true).run(plain, { ChannelName: 'x', RemovedClientAdSlots: new Set() }), plain);
+    // Wired on the worker's media playlist answer, for tracked (live) streams only, and switchable.
+    assert.match(legacySource, /resolve\(new Response\(removeClientAdSlotMarkers\(await processM3U8\(url, await response\.text\(\), realFetch\), StreamInfosByUrl\[url\]\)\)\);/);
+    // An untracked playlist (no stream info) is returned as is.
+    assert.equal(make(true).run(playlist('\n'), undefined), playlist('\n'));
+    assert.match(legacySource, /RemovedClientAdSlots: new Set\(\),/);
+    assert.ok(legacySource.includes('${removeClientAdSlotMarkers.toString()}'));
+    assert.ok(legacySource.includes('RemoveClientAdSlotMarkers = ${RemoveClientAdSlotMarkers};'));
+    assert.ok(legacySource.includes("localStorage.getItem('matteo12sa_blockShrinkAds') === 'false'"));
 });
 
 // 37.0.8: shapes observed on Twitch on 12 November 2026 that 37.0.7 let through.

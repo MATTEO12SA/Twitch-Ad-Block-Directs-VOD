@@ -27,4 +27,19 @@ function makeAdUrl(patch = {}) {
     return 'https://edge.ads.twitch.tv/2018-01-01/3p/ads?' + params;
 }
 
-module.exports = { source, legacySource, vodSource, clientAdsSource, addonSource, makeAdUrl };
+// Browser tests only: Playwright is loaded on demand, so the Node tests run without it.
+function loadChromium() {
+    return require(require.resolve('playwright', { paths: [process.env.VAFT_TEST_NODE_MODULES || process.cwd()] })).chromium;
+}
+// Edge and Chrome at their Windows locations when present, else Playwright's Chromium; VAFT_TEST_EXECUTABLE picks one.
+function testBrowsers({ firstOnly = false } = {}) {
+    if (process.env.VAFT_TEST_EXECUTABLE) return [['Selected browser', process.env.VAFT_TEST_EXECUTABLE]];
+    const installed = [
+        ['Edge', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'],
+        ['Chrome', 'C:/Program Files/Google/Chrome/Application/chrome.exe']
+    ].filter(([, executable]) => fs.existsSync(executable));
+    if (!installed.length) return [['Chromium', undefined]];
+    return firstOnly ? installed.slice(0, 1) : installed;
+}
+
+module.exports = { source, legacySource, vodSource, clientAdsSource, addonSource, makeAdUrl, loadChromium, testBrowsers };

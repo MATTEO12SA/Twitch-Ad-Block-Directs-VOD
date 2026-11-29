@@ -1,7 +1,9 @@
 name: Userscript checks
 
 on:
+  # Pull requests run the checks once per commit; main is checked again after each merge.
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -20,3 +22,19 @@ jobs:
           node-version: '22'
       - run: npm run check
       - run: npm test
+
+  # The userscript in a real browser: native XHR for the VOD module, and the live engine against a fake Twitch.
+  # Nothing is fetched from Twitch: every request is answered by the tests.
+  browser:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .github/checks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - run: npm install --no-save --package-lock=false playwright@1.65.0
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser

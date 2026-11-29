@@ -160,31 +160,33 @@ npm --prefix .github/checks run check
 npm --prefix .github/checks test
 ```
 
-Ces commandes ne demandent aucune dépendance supplémentaire. GitHub Actions les exécute sur les pushes et les pull requests.
-
-Pour les tests de navigateur, depuis la racine du dépôt, entrer dans le dossier technique et installer Playwright comme outil de développement local :
+Ces commandes ne demandent aucune dépendance supplémentaire. Pour les tests de navigateur, installer Playwright comme outil de développement local :
 
 ```sh
 cd .github/checks
 npm install --no-save --package-lock=false playwright@1.65.0
+npx playwright install chromium
 npm run test:browser
 ```
 
-Sous Windows, la suite utilise Chrome et Edge s'ils sont présents aux emplacements standards. Sinon, elle utilise le Chromium fourni par Playwright, à installer avec `npx playwright install chromium`. Un navigateur précis peut être choisi avec la variable d'environnement `VAFT_TEST_EXECUTABLE`. `VAFT_TEST_NODE_MODULES` permet d'utiliser une installation existante de Playwright.
-
-La sortie Node compte aussi les tests parents. Avec Chrome et Edge et les deux placements, **136 tests** correspondent à **132 scénarios et 4 groupes** (38.0.8).
+GitHub Actions lance les deux sur chaque pull request et sur `main` après chaque fusion : la tâche `check` (syntaxe et tests Node), et depuis le 29 novembre 2026 la tâche `browser` (tests de navigateur avec le Chromium de Playwright). Sous Windows, la suite de navigateur utilise Edge et Chrome s'ils sont installés aux emplacements standards. `VAFT_TEST_EXECUTABLE` choisit un navigateur précis, `VAFT_TEST_NODE_MODULES` une installation existante de Playwright, et `VAFT_TEST_SCRIPT` fait passer le faux Twitch sur un autre fichier (une ancienne version par exemple).
 
 ## Ce qui est testé
 
-- Ciblage de la requête XHR GET VAST 3 de pré-roll ou mid-roll pour la VOD actuellement affichée.
-- Passage inchangé des directs, autres placements, bannières, requêtes `fetch /ads` autres que la pub à la pause, autres domaines, autres formats et données ambiguës ou invalides.
-- Depuis la 38.0.8 : réponse 204 vide, sans requête, à la demande `fetch GET edge.ads.twitch.tv/ads` de format `PAUSE_ADS` (chaîne, `URL` ou `Request`) ; passage inchangé des autres méthodes, formats, chemins et domaines ; refus du gestionnaire de pubs de Twitch dans un registre webpack simulé (module lancé seulement quand ses dépendances sont là, refus de Twitch conservé, refus refait après remise à zéro, registre d'extension qui plante sans effet, rythme ralenti après 2 minutes) ; retour arrière, autres origines, cadres et double installation.
-- Réponse XML vide, statut 200, événements natifs, en-têtes personnalisés et type de réponse `document`.
-- Annulation avant et après l'envoi, réutilisation d'un XHR, appels synchrones et arguments de la méthode native `open`.
-- Navigation VOD → direct → VOD sans rechargement.
-- Coexistence pré-roll du complément et du script intégré dans les deux ordres de chargement, sans empilement des interceptions ; limite du mid-roll si l'ancien complément est chargé d'abord.
-- Conservation des nom, identifiant et URL de mise à jour, de `@grant none` et de l'absence de dépendance distante `@require`.
+Les tests sont rangés par partie du script (refonte du 29 novembre 2026). Les doublons ont été retirés : chaque cas de demande laissée intacte n'est plus testé qu'une fois en Node, au lieu de deux fois (pré-roll et mid-roll), et le navigateur n'en garde que trois, qui ont besoin du réseau. Les vérifications « ce texte est dans le code » ont été remplacées par le faux Twitch quand il les couvre.
 
+| Fichier | Tests | Ce qu'il prouve |
+|---|---|---|
+| `tests/release.test.cjs` | 1 | Nom, namespace, liens de mise à jour, `@grant none`, `@run-at document-start`, `@inject-into page`, aucune dépendance `@require`, version identique dans l'en-tête et dans la console, script lisible. |
+| `tests/engine.test.cjs` | 12 | Moteur vaft 68.5.7 avec seulement les changements documentés (empreinte SHA-256 et liste en tête du test), puis chaque correction MATTEO12SA en action : journal de la console, flux en pause gardé, démarrage tardif, qualité en arrière-plan, segments de secours, onglet caché, lecteur mort, rechargements, valeurs du code du Worker, pub qui rétrécit, son et pause de la personne. |
+| `tests/vod.test.cjs` | 59 | Filtre VOD : identique au complément validé à ses changements documentés près, VAST vide pour le pré-roll et le mid-roll des archives et highlights, 27 formes de demande laissées intactes, page de chaîne, navigation, iframe, origines, coexistence avec l'ancien complément, console. |
+| `tests/client-ads.test.cjs` | 5 | Pubs fixes : 204 vide pour la pub à la pause (chaîne, `URL`, `Request`), le reste passe ; refus du gestionnaire de Twitch dans un registre webpack simulé, seulement quand ses dépendances sont là ; refus de Twitch gardé, refus refait après remise à zéro ; registre d'extension qui plante ; rythme ralenti après 2 minutes ; retour arrière, autres origines, cadres et double installation. |
+| `tests/native-xhr.cjs` | 88 (dont 4 groupes) | Filtre VOD dans Chrome et Edge, en pré-roll et en mid-roll : réponse XML vide avec les événements natifs, en-têtes, types de réponse, annulation, réutilisation, appels synchrones, CSP, coexistence, et pub à la pause en `fetch` à travers le crochet du moteur. |
+| `tests/live-engine.cjs` | 8 (dont 1 groupe) | Le moteur des directs de bout en bout face à un faux Twitch, sans Internet. Le Worker du lecteur est reconstruit par le script, avec tout son code. Il vérifie que :<ul><li>une playlist propre passe telle quelle ;</li><li>une pub est remplacée par un flux de secours propre, avec le bandeau et les lignes de console ;</li><li>la fin de pub est vue et le lecteur rechargé ;</li><li>quand tous les flux de secours ont des pubs, chaque segment de pub devient la vidéo vide du moteur ;</li><li>la pub qui rétrécit le stream est retirée, et reste en place avec le réglage `matteo12sa_blockShrinkAds = 'false'` ;</li><li>aucune demande ne sort du faux Twitch.</li></ul> |
+
+Vérification que ces tests attrapent de vrais défauts : la 38.0.5 échoue au faux Twitch quand tous les flux de secours ont des pubs, car elle en garde un avec pub (défaut corrigé en 38.0.6). La 38.0.6 échoue sur la pub qui rétrécit, dont le retrait date de la 38.0.7. Deux copies cassées exprès (détection des pubs coupée, vidéo vide coupée) échouent chacune exactement à l'endroit cassé.
+
+Les essais sur le vrai Twitch (démarrage, pubs simulées, qualité, onglet caché, pause, son, navigation, réseau, démarrage tardif, TwitchNoSub, VOD) se font hors dépôt. Leurs résultats sont résumés dans chaque version ci-dessus.
 La réponse locale utilise une URL `data:`. Son `responseURL` est donc local. Une politique CSP interdisant `data:` dans `connect-src` entraîne une erreur native : la suite vérifie cette limite, elle ne la contourne pas. Les captures utilisateur confirment l'acceptation de cette réponse dans la session Twitch testée.
 
 ## Pour signaler un problème

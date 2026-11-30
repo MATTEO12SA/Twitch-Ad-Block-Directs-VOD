@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAD VAFT MATTEO12SA
 // @namespace    https://github.com/MATTEO12SA/twitch-vaft-violentmonkey
-// @version      38.0.8
+// @version      38.0.9
 // @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions), filtre les pré-rolls et mid-rolls VOD VAST pris en charge, et refuse les pubs fixes dont la pub à la pause.
 // @updateURL    https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
@@ -51,9 +51,10 @@
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 93;// Used to prevent conflicts with outdated versions of the scripts
-    const MATTEO12SA_VERSION = '38.0.8';// MATTEO12SA: shown in the console; a test keeps it equal to @version
+    const MATTEO12SA_VERSION = '38.0.9';// MATTEO12SA: shown in the console; a test keeps it equal to @version
     vaftLog('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (window.top === window.self) vaftLog('Twitch Ad Block ' + MATTEO12SA_VERSION + ' chargé', 'info');
+    window[Symbol.for('MATTEO12SA.vaft.version')] = MATTEO12SA_VERSION;// MATTEO12SA: quoted by the missed-ad alarm
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         vaftLog('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
         vaftLog('Un autre script VAFT est déjà actif : ce moteur reste en veille. Garde un seul script activé.', 'warn');
@@ -421,6 +422,7 @@
                     ${vaftLog.toString()}
                     ${hasAdTags.toString()}
                     ${removeClientAdSlotMarkers.toString()}
+                    ${reportUnmarkedAdSegments.toString()}
                     ${getMatchedAdSignifiers.toString()}
                     ${stripAdSegments.toString()}
                     ${videoCodecFamily.toString()}
@@ -568,6 +570,9 @@
                             if (driftCatchUpTimeout) { clearTimeout(driftCatchUpTimeout); driftCatchUpTimeout = null; }
                             try { getPlayerVideoElement().playbackRate = 1.0; } catch {}
                         }
+                    } else if (e.data.key == 'MissedAdAlarm') {
+                        // MATTEO12SA: the worker's clue goes to the missed-ad alarm, which writes the whole report.
+                        window.dispatchEvent(new CustomEvent('matteo12sa-missed-ad', { detail: String(e.data.clue) }));
                     } else if (e.data.key == 'PauseResumePlayer') {
                         doTwitchPlayerTask(true, false);
                     } else if (e.data.key == 'ReloadPlayer') {
@@ -862,6 +867,29 @@
             }
             return '';
         });
+    }
+    // MATTEO12SA: missed-ad alarm, playlist side. Every segment of a live playlist is titled "live" ("#EXTINF:2.000,live":
+    // 999 out of 999 on 12 channels, measured on 30 Nov 2026), and the engine strips the others as ads (no ",live" in
+    // the line, as in stripAdSegments), but only once a known ad marker is in the playlist. Segments that are not live
+    // with no known marker are an ad the engine does not recognise (Twitch changed its marker): nothing is blocked, and
+    // the page's missed-ad alarm writes the report, with the titles and the unknown DATERANGE classes needed to add the
+    // new marker. Approach of Helli24/TwitchAdSolutions ("Possible missed ad"). At most once a minute per stream.
+    // Serialized into the worker.
+    function reportUnmarkedAdSegments(textStr, streamInfo) {
+        // A normal playlist stops at this test.
+        if (!/^#EXTINF:(?![^\r\n]*,live)/m.test(textStr) || Date.now() - (streamInfo.LastMissedAdAlarmAt || 0) < 60000) return;
+        streamInfo.LastMissedAdAlarmAt = Date.now();
+        const titles = new Set();
+        for (const m of textStr.matchAll(/^#EXTINF:(?![^\r\n]*,live)[^,\r\n]*,?([^\r\n]*)$/gm)) {
+            const title = m[1].trim();
+            titles.add(title ? title.replace(/\|.*$/, '|…') : '(sans titre)');
+        }
+        const classes = new Set([...textStr.matchAll(/^#EXT-X-DATERANGE:[^\r\n]*?CLASS="([^"]+)"/gm)].map((m) => m[1])
+            .filter((c) => !KnownNonAdSignifiers.some((s) => s && c.includes(s))));
+        const clue = 'la playlist de ' + streamInfo.ChannelName + ' a des segments qui ne sont pas du direct, sans annonce de pub connue du script (titres : ' +
+            [...titles].slice(0, 5).join(', ') + ' ; annonces inconnues : ' + ([...classes].join(', ') || 'aucune') + ')';
+        vaftLog('[AD DEBUG] Missed-ad alarm: ' + clue);
+        postMessage({ key: 'MissedAdAlarm', clue });
     }
     function hasAdTags(textStr) {
         return AdSignifiers.some((s) => s && textStr.includes(s));
@@ -1169,6 +1197,7 @@
             }
         }
         const haveAdTags = hasAdTags(textStr) || SimulatedAdsDepth > 0;
+        if (!haveAdTags && !streamInfo.IsShowingAd) reportUnmarkedAdSegments(textStr, streamInfo);// MATTEO12SA: missed-ad alarm
         // Cache the clean main stream m3u8 for all-stripped recovery fallback.
         // Updated during non-ad polls (outside of any ad break), so by the time an ad
         // break starts, streamInfo.LastCleanNativeM3U8 holds a snapshot ~1-2 seconds old
@@ -3431,15 +3460,18 @@
     const installedKey = Symbol.for('MATTEO12SA.vaft.clientAds');
     if (window[installedKey]) return;
     window[installedKey] = true;
+    // 38.0.9: where the decline stands, read by the missed-ad alarm below.
+    const shared = window[Symbol.for('MATTEO12SA.vaft.displayAdsState')] = { state: 'en recherche' };
     // Opt-out: localStorage 'matteo12sa_blockDisplayAds' = 'false', then reload.
-    try { if (localStorage.getItem('matteo12sa_blockDisplayAds') === 'false') return; } catch {}
+    try { if (localStorage.getItem('matteo12sa_blockDisplayAds') === 'false') { shared.state = 'désactivé par le réglage'; return; } } catch {}
 
-    // Same tag as the live engine. Lines that are not shown are the detailed journal (matteo12saDebug()).
-    function log(text, shown) {
+    // Same tag as the live engine. level 'ok' (green) and 'warn' (orange) are always shown; lines without a level are
+    // the detailed journal (matteo12saDebug()).
+    function log(text, level) {
         try {
-            if (!shown && localStorage.getItem('matteo12sa_debug') !== '1') return;
+            if (!level && localStorage.getItem('matteo12sa_debug') !== '1') return;
             console.log('%cMATTEO12SA%c %s', 'background:#9146FF;color:#fff;font-weight:bold;padding:1px 6px;border-radius:3px',
-                shown ? 'color:#22a06b' : 'color:#888', text);
+                level === 'ok' ? 'color:#22a06b' : level === 'warn' ? 'color:#d97706' : 'color:#888', text);
         } catch {}
     }
 
@@ -3467,7 +3499,7 @@
     if (typeof pageFetch === 'function') {
         const fetchWrapper = function (input, init) {
             if (!isPauseAdRequest(input, init)) return pageFetch.apply(this, arguments);
-            log('Pub à la pause bloquée, demande n° ' + (++blockedPauseAds), true);
+            log('Pub à la pause bloquée, demande n° ' + (++blockedPauseAds), 'ok');
             return Promise.resolve(new Response(null, { status: 204 }));
         };
         fetchWrapper.toString = () => 'function fetch() { [native code] }';
@@ -3489,6 +3521,7 @@
     let attempts = 0;
     let declinedOnce = false;
     let declineFailed = false;
+    let missShown = false;// the "manager not found" warning was shown (with a player on the page)
 
     // webpack runs the callback of a pushed chunk with its require once it owns the array; before that the push is
     // a plain append, so the entry is taken back out (null: try again later). A string chunk id, as FrankerFaceZ's
@@ -3579,22 +3612,38 @@
             attempts++;
             manager = findInRegistries();
             if (!manager) {
-                // Not found, or found but some module it needs never registered.
-                if (attempts === FastAttempts) log('Gestionnaire de pubs de Twitch introuvable ou pas prêt après 2 min, nouvel essai toutes les 10 s');
+                // Not found, or found but some module it needs never registered. Shown once a player is on the page
+                // (the manager is there on live and VOD pages), even if that comes later: Twitch probably changed it.
+                if (attempts >= FastAttempts) {
+                    shared.state = 'gestionnaire introuvable';
+                    const missed = 'Le gestionnaire de pubs de Twitch reste introuvable : des pubs fixes peuvent passer (la pub à la pause reste bloquée)';
+                    if (!missShown && document.querySelector('.video-player')) {
+                        missShown = true;
+                        log(missed, 'warn');
+                    } else if (attempts === FastAttempts) {
+                        log(missed);
+                    }
+                }
                 return;
             }
             registries.clear();
             if (manager.declineReason) log('Pubs fixes déjà refusées par Twitch (' + manager.declineReason + ')');
         }
         // Checked again every 5 s: declined already, by this script or by Twitch itself (Turbo), is left as it is.
-        if (manager.declineReason || declineFailed) return;
+        if (manager.declineReason) {
+            shared.state = 'refusées';
+            return;
+        }
+        if (declineFailed) return;
         try { manager.decline(DeclineReason, { sendEvent: false }); } catch {}
         if (!manager.declineReason) {
             declineFailed = true;
-            log('Le refus des pubs fixes n\'a pas pris');
+            shared.state = 'refus sans effet';
+            log('Le refus des pubs fixes ne prend plus (Twitch a changé) : des pubs fixes peuvent passer (la pub à la pause reste bloquée)', 'warn');
         } else if (!declinedOnce) {
             declinedOnce = true;
-            log('Pubs fixes refusées à la source (dont la pub à la pause)', true);
+            shared.state = 'refusées';
+            log('Pubs fixes refusées à la source (dont la pub à la pause)', 'ok');
         } else {
             log('Pubs fixes refusées à nouveau (Twitch avait remis son gestionnaire à zéro)');
         }
@@ -3603,4 +3652,122 @@
         try { declineDisplayAds(); } catch (err) { log('Recherche du gestionnaire de pubs : ' + (err && err.message || err)); }
         setTimeout(tick, manager ? 5000 : attempts < FastAttempts ? 500 : 10000);
     })();
+})();
+
+// Missed-ad alarm (MATTEO12SA, 38.0.9): when Twitch shows an ad that the script did not block, the console says so, with what is needed to fix it.
+(() => {
+    'use strict';
+
+    // Same scope as the other modules: Twitch's own pages, top frame only. Read only: nothing is hidden or reloaded.
+    if (window.location.origin !== 'https://www.twitch.tv' && window.location.origin !== 'https://twitch.tv') return;
+    if (window.top !== window.self) return;
+    const installedKey = Symbol.for('MATTEO12SA.vaft.missedAdAlarm');
+    if (window[installedKey]) return;
+    window[installedKey] = true;
+
+    // Always shown, as they are meant to be copied into a report: the alarm in orange, the details plain.
+    function log(text, level) {
+        try {
+            console.log('%cMATTEO12SA%c %s', 'background:#9146FF;color:#fff;font-weight:bold;padding:1px 6px;border-radius:3px',
+                level === 'warn' ? 'color:#d97706' : '', text);
+        } catch {}
+    }
+
+    // Ad requests that really left the page (one answered locally never shows here): host and path, plus placement and
+    // format only, as the rest of an ad address identifies the viewer. Every resource of the page passes here: the
+    // text test comes first, an address is parsed only for an ad server.
+    const AdHosts = /^https:\/\/([^/]+\.)?(ads\.twitch\.tv|amazon-adsystem\.com|doubleclick\.net|imasdk\.googleapis\.com)\//;
+    const recentAdRequests = [];
+    try {
+        new PerformanceObserver((list) => {
+            for (const entry of list.getEntries()) {
+                if (!AdHosts.test(entry.name) || entry.name.includes('BLOCKER_PROBE')) continue;// BLOCKER_PROBE: Twitch's own ad-blocker test, on every page
+                let url;
+                try { url = new URL(entry.name); } catch { continue; }
+                const bp = url.searchParams.get('bp'), afmt = url.searchParams.get('afmt');
+                recentAdRequests.push({ at: Date.now(), what: url.hostname + url.pathname.slice(0, 40) + (bp ? ' bp=' + bp : '') + (afmt ? ' afmt=' + afmt : '') });
+                if (recentAdRequests.length > 20) recentAdRequests.shift();
+            }
+        }).observe({ type: 'resource', buffered: true });
+    } catch {}
+
+    // Twitch's own ad UI in its player: label and countdown of a video ad ("video-ad-label", "video-ad-countdown"...),
+    // ad banner (the watchdog list of Helli24/TwitchAdSolutions, MIT). The name is checked first: "video-ad" as a whole
+    // part of it, never an ad-free (Turbo) offer. Then it counts only with visible text, so an empty placeholder never
+    // triggers.
+    const AdUiSelector = '[data-a-target*="video-ad"],[data-test-selector*="video-ad"],[data-test-selector="ad-banner-default-id"]';
+    function findAdUi() {
+        for (const el of document.querySelectorAll(AdUiSelector)) {
+            const name = el.getAttribute('data-a-target') || el.getAttribute('data-test-selector') || '';
+            if (!/(^|-)video-ad(-|$)|^ad-banner/.test(name) || /free/i.test(name)) continue;
+            const text = (el.textContent || '').trim().replace(/\s+/g, ' ');
+            if (!text || !el.getClientRects().length || el.closest('.tas-adblock-overlay')) continue;
+            return 'étiquette de pub de Twitch affichée (' + name + ' : « ' + text.slice(0, 50) + ' »)';
+        }
+        return null;
+    }
+    // The picture pushed into a corner for an ad (squeezeback): Twitch's <video> fills the player box whatever the
+    // stream's shape, so a box clearly smaller than the player with the player's own proportions is the stream pushed
+    // aside. Letterboxing changes the proportions, and a mini-player shrinks both boxes. scamorza/TwitchAdBlock (MIT)
+    // watches the same sign.
+    function findShrunkPicture(player) {
+        const video = player.querySelector('video:not([data-tas-ad-hidden])');
+        if (!video) return null;
+        const p = player.getBoundingClientRect(), v = video.getBoundingClientRect();
+        if (p.width < 250 || p.height < 140 || !v.width || !v.height) return null;
+        const ratio = v.width / p.width;
+        const sameShape = Math.abs(v.width / v.height - p.width / p.height) <= (p.width / p.height) * 0.05;
+        return ratio < 0.9 && sameShape ? 'image du direct rétrécie à ' + Math.round(ratio * 100) + ' % du lecteur (pub en incrustation ?)' : null;
+    }
+
+    function report(clue) {
+        const path = location.pathname;
+        const banner = document.querySelector('.tas-adblock-overlay');
+        const blocking = !!banner && banner.style.display !== 'none';
+        const videos = [...document.getElementsByTagName('video')].map((v) => {
+            const src = v.currentSrc || v.getAttribute('src') || '';
+            let where = 'sans source';
+            if (src.startsWith('blob:')) where = 'flux du lecteur';
+            else if (src) { try { where = new URL(src, location.href).hostname; } catch { where = 'source illisible'; } }
+            return where + (v.dataset.tasAdHidden ? ' (cachée par le script)' : '') + (v.paused ? ', en pause' : '');
+        });
+        const recent = recentAdRequests.filter((r) => Date.now() - r.at < 120000).map((r) => r.what);
+        const displayAds = window[Symbol.for('MATTEO12SA.vaft.displayAdsState')]?.state || 'inconnu';
+        const version = window[Symbol.for('MATTEO12SA.vaft.version')] || 'inconnue';
+        log('Une pub semble passer sans être bloquée : copie ces lignes pour la signaler', 'warn');
+        log('Indice : ' + clue);
+        log('Page : ' + (path.startsWith('/videos/') ? 'VOD ' : 'direct ') + path + ' — script ' + version +
+            ' — coupure pub gérée par le script : ' + (blocking ? 'oui' : 'non') + ' — pubs fixes : ' + displayAds);
+        log('Vidéos sur la page : ' + (videos.length ? videos.join(' ; ') : 'aucune'));
+        log('Demandes de pub parties ces 2 dernières minutes : ' + (recent.length ? recent.join(' ; ') : 'aucune'));
+    }
+
+    // Playlist clue from the live engine's worker (segments that are not live, with no known ad marker).
+    window.addEventListener('matteo12sa-missed-ad', (e) => { try { report(String(e.detail)); } catch {} });
+
+    // Checked every second on a page with a player, outside the breaks the script blocks: during those, Twitch shows
+    // its own label anyway ("Retrouvez <chaîne> après cette publicité", seen on 30 Nov 2026 while the ad was blocked),
+    // so neither its label nor the picture means an ad got through (Helli24's watchdog waits for no break either).
+    // The same 15 s after such a break, while the player reloads and Twitch's label may linger. A clue must hold 2 s (a
+    // resize or a layout change does not), then one alarm per appearance (lastAt >= since), and at most one a minute
+    // for each clue.
+    const watches = [findAdUi, findShrunkPicture].map((find) => ({ find, since: 0, lastAt: -Infinity }));
+    let lastBlockingAt = -Infinity;
+    setInterval(() => {
+        const now = Date.now();
+        const player = document.querySelector('.video-player');
+        const banner = document.querySelector('.tas-adblock-overlay');
+        if (banner && banner.style.display !== 'none') lastBlockingAt = now;
+        const afterBreak = now - lastBlockingAt < 15000;
+        for (const watch of watches) {
+            let clue = null;
+            try { clue = player && !afterBreak && watch.find(player); } catch {}
+            if (!clue) { watch.since = 0; continue; }
+            watch.since ||= now;
+            if (watch.lastAt < watch.since && now - watch.since >= 2000 && now - watch.lastAt >= 60000) {
+                watch.lastAt = now;
+                try { report(clue); } catch {}
+            }
+        }
+    }, 1000);
 })();

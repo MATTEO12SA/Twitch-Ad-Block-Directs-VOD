@@ -11,7 +11,12 @@ const clientAdsMarker = '// Client-side ads (MATTEO12SA';
 const clientAdsOffset = source.indexOf(clientAdsMarker);
 if (clientAdsOffset === -1) throw new Error('client-side ads marker is missing');
 const vodSource = source.slice(source.indexOf('(() => {', markerOffset), clientAdsOffset).trimEnd() + '\n';
-const clientAdsSource = source.slice(source.indexOf('(() => {', clientAdsOffset));
+// 38.0.9: the missed-ad alarm module follows the client-side ads module.
+const alarmMarker = '// Missed-ad alarm (MATTEO12SA';
+const alarmOffset = source.indexOf(alarmMarker);
+if (alarmOffset === -1) throw new Error('missed-ad alarm marker is missing');
+const clientAdsSource = source.slice(source.indexOf('(() => {', clientAdsOffset), alarmOffset).trimEnd() + '\n';
+const alarmSource = source.slice(source.indexOf('(() => {', alarmOffset));
 const legacySource = source.slice(0, markerOffset).trim();
 const addonSource = fs.readFileSync(path.join(__dirname, 'fixtures', 'vod-addon-0.1.0.js'), 'utf8').replace(/\r\n/g, '\n');
 
@@ -42,4 +47,4 @@ function testBrowsers({ firstOnly = false } = {}) {
     return firstOnly ? installed.slice(0, 1) : installed;
 }
 
-module.exports = { source, legacySource, vodSource, clientAdsSource, addonSource, makeAdUrl, loadChromium, testBrowsers };
+module.exports = { source, legacySource, vodSource, clientAdsSource, alarmSource, addonSource, makeAdUrl, loadChromium, testBrowsers };

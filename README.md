@@ -1,6 +1,6 @@
 # Twitch Ad Block Directs & VOD
 
-**Par MATTEO12SA · Pour Violentmonkey · Version 38.0.8**
+**Par MATTEO12SA · Pour Violentmonkey · Version 38.0.9**
 
 Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtrer certains formats publicitaires vidéo avant et pendant les rediffusions.
 
@@ -11,7 +11,7 @@ Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtr
 1. Installer [Violentmonkey](https://violentmonkey.github.io/get-it/).
 2. Garder une seule version de VAFT active. Désactiver les anciens scripts TwitchAdSolutions et l'ancien complément **VOD VAST - test** s'il est encore installé.
 3. Cliquer sur **Installer ou mettre à jour le script**, puis confirmer dans Violentmonkey.
-4. Vérifier la version **38.0.8**, puis recharger Twitch.
+4. Vérifier la version **38.0.9**, puis recharger Twitch.
 
 Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'entrée existante **TwitchAD VAFT MATTEO12SA**, remplacer l'ancien code, enregistrer puis recharger Twitch. Le nom et le namespace restent identiques pour conserver cette entrée lors des mises à jour.
 
@@ -34,6 +34,7 @@ Depuis la 38.0.2, le moteur des directs est nouveau ; le filtre VOD de la 37.0.8
 Les lignes du script commencent par une balise violette **MATTEO12SA**, pour les repérer parmi celles de Twitch.
 
 - **Par défaut**, seules les lignes utiles s'affichent : version chargée, pub détectée, pub bloquée, fin de la pub, rechargement du lecteur, pub VOD bloquée, pub en incrustation empêchée, pubs fixes refusées à la source, pub à la pause bloquée, et les problèmes.
+- **Alarme « pub ratée » :** depuis la 38.0.9, si une pub semble passer sans être bloquée (par exemple après une mise à jour de Twitch), une ligne orange l'écrit : « Une pub semble passer sans être bloquée : copie ces lignes pour la signaler ». Les lignes suivantes donnent l'indice et ce qu'il faut pour corriger le script : les copier dans un [signalement](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues). Elle ne cache ni ne bloque rien.
 - **Démarrage tardif :** si le script démarre après le lecteur de Twitch, il recharge le lecteur, puis la page si nécessaire (une fois au plus toutes les 10 minutes par onglet), et l'annonce en orange.
 - **Journal détaillé :** taper `matteo12saDebug()` dans la console. `matteo12saDebug(false)` revient au mode court. Le choix est conservé.
 
@@ -41,7 +42,7 @@ Les lignes du script commencent par une balise violette **MATTEO12SA**, pour les
 
 Les mises à jour automatiques proviennent de la branche `main` de ce dépôt et sont recherchées périodiquement par Violentmonkey. Le lien d'installation permet aussi une mise à jour manuelle. Recharger Twitch après la mise à jour.
 
-Pour [signaler un problème](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues), préciser la version, le navigateur, les scripts actifs et les étapes du problème. Pour une publicité, indiquer s'il s'agit d'un direct ou d'une VOD, et à quel moment elle apparaît. Ne pas publier de cookies ni de jetons de connexion.
+Pour [signaler un problème](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues), préciser la version, le navigateur, les scripts actifs et les étapes du problème. Pour une publicité, indiquer s'il s'agit d'un direct ou d'une VOD, et à quel moment elle apparaît, et copier les lignes **MATTEO12SA** de la console (surtout l'alarme « pub ratée » si elle s'affiche). Ne pas publier de cookies ni de jetons de connexion.
 
 ## Crédits
 

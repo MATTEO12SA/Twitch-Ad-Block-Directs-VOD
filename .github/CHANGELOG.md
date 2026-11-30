@@ -1,5 +1,22 @@
 # Journal des versions
 
+## 38.0.9 — 30 novembre 2026
+
+- **Alarme « pub ratée » dans la console :** si une mise à jour de Twitch fait passer une pub que le script ne bloque pas, la console l'écrit en orange : « Une pub semble passer sans être bloquée : copie ces lignes pour la signaler ». Les lignes suivantes donnent l'indice, la page, la version du script, si une coupure était en cours, les vidéos de la page et les demandes de pub parties récemment. Seuls le serveur, le chemin, le placement et le format de ces demandes sont écrits, sans rien qui identifie la personne.
+- **Ce qui la déclenche :**
+  - **une annonce de pub inconnue dans la playlist d'un direct** : des segments qui ne sont pas du direct, sans aucune annonce connue du script. Mesuré le 30 novembre : sur 12 chaînes, les 999 segments d'un direct normal sont tous marqués comme du direct. L'alarme donne le nom des annonces inconnues du script, ce qui suffit pour ajouter la nouvelle. Même approche que [Helli24/TwitchAdSolutions](https://github.com/Helli24/TwitchAdSolutions) ;
+  - **l'étiquette ou le compte à rebours de pub de Twitch** affiché dans le lecteur pendant au moins 2 secondes. La liste vient de Helli24/TwitchAdSolutions (licence MIT). Un élément vide ou caché ne compte pas ;
+  - **l'image du direct rétrécie** dans le lecteur, avec les mêmes proportions, comme pour une pub en incrustation, pendant au moins 2 secondes. Un format différent (bandes noires, direct vertical) ou le mini-lecteur ne comptent pas. Même idée que [scamorza/TwitchAdBlock](https://github.com/scamorza/TwitchAdBlock) (licence MIT).
+- L'alarme ne fait que regarder : elle ne cache rien, ne recharge rien et ne bloque rien. Elle sonne au plus une fois par apparition, et au plus une fois par minute pour chaque indice.
+- **Pas pendant une coupure que le script bloque**, ni dans les 15 secondes qui suivent. Pendant ces coupures, Twitch affiche quand même son propre message (« Retrouvez <chaîne> après cette publicité »), même quand la pub est bloquée. La batterie de tests l'a vu sur Twitch le 30 novembre, et l'aurait pris pour une pub ratée.
+- **Pubs fixes :** si le refus à la source ne prend plus, ou si le gestionnaire de pubs de Twitch reste introuvable 2 minutes sur une page qui a un lecteur, une ligne orange le dit au lieu de rester dans le journal détaillé. La pub à la pause reste bloquée dans les deux cas.
+- Rien d'autre ne change : blocage des directs, filtre VOD, pubs fixes et son identiques à la 38.0.8.
+- **Validation :**
+  - 84 tests Node et 98 tests en navigateur. Dans le faux Twitch, des segments de pub sous une annonce renommée et une étiquette de pub sur la page font sonner l'alarme ; la 38.0.8 échoue à ces deux étapes.
+  - Sur le vrai Twitch, la batterie complète (34 tests) a été lancée sur la 38.0.9. L'alarme sonne dans les 3 essais faits pour elle : fausse étiquette de pub dans le lecteur, image rétrécie à 60 %, segments de pub sous une annonce inconnue. Elle ne sonne dans aucun des autres essais : pubs, onglet caché, pause, son, navigation, réseau, VOD, TwitchNoSub, deux onglets.
+  - Un premier passage avait trouvé une fausse alarme pendant une coupure bloquée (le message de Twitch « Retrouvez … après cette publicité »), corrigée avant cette version.
+- **Non couvert :** aucune vraie pub ratée n'a pu être provoquée sur Twitch. L'alarme a été vérifiée avec des signes imités, au format de Twitch.
+
 ## 38.0.8 — 29 novembre 2026
 
 - **Pub à la pause :** quand on met en pause un direct ou une VOD, la page de Twitch demande une pub fixe à afficher par-dessus le lecteur (`edge.ads.twitch.tv/ads`, format `PAUSE_ADS`, mesuré sur Twitch le 29 novembre). Cette demande passe par `fetch` et ne ressemble pas à la pub vidéo d'avant VOD : le filtre VOD ne la voyait pas, et le README la donnait comme limite.

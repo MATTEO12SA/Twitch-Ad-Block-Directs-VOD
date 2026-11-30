@@ -2,18 +2,9 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const { chromium } = require(require.resolve('playwright', {
-    paths: [process.env.VAFT_TEST_NODE_MODULES || process.cwd()]
-}));
-const { source, addonSource, makeAdUrl: makeFixtureAdUrl } = require('./helpers.cjs');
-const installedWindowsBrowsers = [
-    ['Edge', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'],
-    ['Chrome', 'C:/Program Files/Google/Chrome/Application/chrome.exe']
-].filter(([, executable]) => fs.existsSync(executable));
-const browsers = process.env.VAFT_TEST_EXECUTABLE
-    ? [['Selected browser', process.env.VAFT_TEST_EXECUTABLE]]
-    : installedWindowsBrowsers.length ? installedWindowsBrowsers : [['Chromium', undefined]];
+const { source, addonSource, makeAdUrl: makeFixtureAdUrl, loadChromium, testBrowsers } = require('./helpers.cjs');
+const chromium = loadChromium();
+const browsers = testBrowsers();
 
 for (const [name, executablePath] of browsers) {
   for (const placement of ['preroll', 'midroll']) {
@@ -118,22 +109,12 @@ for (const [name, executablePath] of browsers) {
             assert.equal(result, 0);
         });
 
+        // Every pass-through case is checked in vod.test.cjs; these three only show that a request left alone
+        // really goes to the network with native XHR (another method, another server, another page in "u").
         const untouched = [
             ['another method', { method: 'POST' }],
             ['another host', { url: makeAdUrl().replace('edge.ads.twitch.tv', 'example.test') }],
-            ['another path', { url: makeAdUrl().replace('/2018-01-01/3p/ads?', '/ads?') }],
-            ['another format', { url: makeAdUrl({ rt: 'json' }) }],
-            ['unsupported placement', { url: makeAdUrl({ bp: 'postroll' }) }],
-            ['unknown placement', { url: makeAdUrl({ bp: 'unknown' }) }],
-            ['missing placement', { url: makeAdUrl().replace('bp=' + placement + '&', '') }],
-            ['duplicate placement', { url: makeAdUrl() + '&bp=midroll' }],
-            ['another VOD', { url: makeAdUrl({ u: 'https://www.twitch.tv/videos/987654321' }) }],
-            ['a live URL in the request', { url: makeAdUrl({ u: 'https://www.twitch.tv/fixture_channel' }) }],
-            ['a live content marker', { url: makeAdUrl({ pj: JSON.stringify({ delivery_type: 'csai', adunit: 'web_csai', v: 'LIVE' }) }) }],
-            ['an unvalidated content type', { url: makeAdUrl({ pj: JSON.stringify({ delivery_type: 'csai', adunit: 'web_csai', v: 'UPLOAD' }) }) }],
-            ['malformed metadata', { url: makeAdUrl({ pj: '{' }) }],
-            ['a banner slot', { url: makeAdUrl({ slots: JSON.stringify([{ id: 'homepage', mt: 'd' }]) }) }],
-            ['ambiguous duplicate parameter', { url: makeAdUrl() + '&rt=json' }]
+            ['another VOD', { url: makeAdUrl({ u: 'https://www.twitch.tv/videos/987654321' }) }]
         ];
         for (const [scenario, options] of untouched) {
             await t.test(`passes through ${scenario}`, async () => {

@@ -1,5 +1,34 @@
 # Validation et contribution
 
+## Version 38.0.9 — 30 novembre 2026
+
+- Base : 38.0.8 (commit `4526788`, puis la refonte des tests `761dc44`).
+- **Moteur :**
+  - `reportUnmarkedAdSegments`, sérialisée dans le Worker, est appelée dans `processM3U8` quand aucune annonce connue n'est présente et qu'aucune coupure n'est en cours. Une ligne `#EXTINF` sans `,live` compte comme un segment qui n'est pas du direct, comme dans `stripAdSegments` ; un test rapide laisse passer une playlist normale.
+  - L'indice (titres, et classes `EXT-X-DATERANGE` hors `KnownNonAdSignifiers`) part vers la page par le message `MissedAdAlarm`, puis l'événement `matteo12sa-missed-ad`. C'est l'alarme qui écrit le rapport, au plus une fois par minute et par direct.
+  - La version est publiée par `Symbol.for('MATTEO12SA.vaft.version')`.
+  - Corps du moteur : SHA-256 `bd51febdccb17b70c6b857ef7db509eb234a8f5eeb037f4f98e16944991e5f4f`.
+- **Nouveau module après celui des pubs fixes** (marqueur `// Missed-ad alarm (MATTEO12SA`), en lecture seule. Il regarde chaque seconde deux choses :
+  - l'interface de pub de Twitch avec du texte visible (sélecteurs `video-ad-label`, `video-ad-countdown`, `ad-banner-default-id` et dérivés) ;
+  - l'image du direct rétrécie à moins de 90 % du lecteur, avec les mêmes proportions à 5 % près.
+
+  Ces contrôles ne tournent que sur une page avec un lecteur, et jamais pendant une coupure bloquée par le script ni dans les 15 s qui suivent. Twitch y affiche son propre message, « Retrouvez <chaîne> après cette publicité », vu par la batterie : c'était une fausse alarme, corrigée. Un indice doit tenir 2 s, puis il donne une alarme par apparition et au plus une par minute. Les demandes de pub récentes sont lues avec `PerformanceObserver` (test de texte d'abord) : seuls l'hôte, le chemin, `bp` et `afmt` sont gardés.
+- **Module des pubs fixes :** l'état du refus est partagé (`Symbol.for('MATTEO12SA.vaft.displayAdsState')`). « Le refus ne prend plus » et « gestionnaire introuvable » passent en orange, le second seulement quand un lecteur est sur la page.
+- **Mesure préalable** (`outils-test-twitch\sondes\probe-segment-titles.cjs`) : 12 chaînes, 72 playlists, 999 segments, tous titrés `live`.
+- **Tests :** 84 tests Node et 98 tests navigateur réussis.
+  - Nouveaux : `tests/alarm.test.cjs`, plus l'alarme de la playlist dans `engine.test.cjs`.
+  - Dans le faux Twitch, deux nouvelles étapes : des segments de pub sous une annonce renommée font sonner l'alarme sans rien changer à la playlist ; une étiquette de pub sur la page fait de même. Il vérifie aussi qu'aucune alarme n'a sonné pendant les étapes normales.
+  - La 38.0.8 échoue à ces deux étapes.
+- **Essais réels** (`outils-test-twitch\lancer-tout.ps1`, 34 tests ; nouveaux scénarios `alarme-etiquette`, `alarme-retrecie`, `alarme-segments`) :
+  - l'alarme sonne dans les 3 essais prévus ;
+  - aucune fausse alarme dans les 31 autres ;
+  - deux échecs ponctuels sur une même chaîne (5opka : lecteur en pause 4 s à la fin, fin de pub détectée en 12 s) ont été refaits côte à côte en 38.0.8 et 38.0.9 sur cette chaîne : OK pour les deux versions ;
+  - `navigation` a été corrigé dans l'outil : la VOD visitée exprès n'est plus prise pour une chaîne hors ligne.
+- **Premier passage :** une fausse alarme pendant une coupure bloquée (message de Twitch « Retrouvez … après cette publicité »), d'où la règle « pas pendant une coupure bloquée ni 15 s après ».
+- **Relectures :**
+  - `/code-review` : sélecteurs trop larges, et avertissement « gestionnaire introuvable » quand le lecteur arrive plus tard ; les deux sont corrigés.
+  - `/simplify` : alarme de la playlist envoyée à la page pour un rapport complet, annonces connues retirées de l'indice, version lue depuis le moteur, travail par seconde allégé.
+
 ## Version 38.0.8 — 29 novembre 2026
 
 - Base : 38.0.7 (commit `b96d6fa`). Nouveau module après le module VOD (marqueur `// Client-side ads (MATTEO12SA`) : enveloppe de `fetch` qui répond 204 vide à `GET edge.ads.twitch.tv/ads` de format `PAUSE_ADS` ; recherche du gestionnaire de pubs de Twitch dans les registres webpack de la page (classe aux méthodes statiques `startProcessingRequests` et `decline`, module lancé seulement quand tous les modules qu'il demande sont enregistrés), puis `decline('player_size', { sendEvent: false })`, vérifié toutes les 5 s. Retour arrière `localStorage matteo12sa_blockDisplayAds = 'false'`. `helpers.cjs` découpe désormais le fichier en trois parties.
@@ -178,11 +207,12 @@ Les tests sont rangés par partie du script (refonte du 29 novembre 2026). Les d
 | Fichier | Tests | Ce qu'il prouve |
 |---|---|---|
 | `tests/release.test.cjs` | 1 | Nom, namespace, liens de mise à jour, `@grant none`, `@run-at document-start`, `@inject-into page`, aucune dépendance `@require`, version identique dans l'en-tête et dans la console, script lisible. |
-| `tests/engine.test.cjs` | 12 | Moteur vaft 68.5.7 avec seulement les changements documentés (empreinte SHA-256 et liste en tête du test), puis chaque correction MATTEO12SA en action : journal de la console, flux en pause gardé, démarrage tardif, qualité en arrière-plan, segments de secours, onglet caché, lecteur mort, rechargements, valeurs du code du Worker, pub qui rétrécit, son et pause de la personne. |
+| `tests/engine.test.cjs` | 13 | Moteur vaft 68.5.7 avec seulement les changements documentés (empreinte SHA-256 et liste en tête du test), puis chaque correction MATTEO12SA en action : journal de la console, flux en pause gardé, démarrage tardif, qualité en arrière-plan, segments de secours, onglet caché, lecteur mort, rechargements, valeurs du code du Worker, pub qui rétrécit, son et pause de la personne. |
 | `tests/vod.test.cjs` | 59 | Filtre VOD : identique au complément validé à ses changements documentés près, VAST vide pour le pré-roll et le mid-roll des archives et highlights, 27 formes de demande laissées intactes, page de chaîne, navigation, iframe, origines, coexistence avec l'ancien complément, console. |
 | `tests/client-ads.test.cjs` | 5 | Pubs fixes : 204 vide pour la pub à la pause (chaîne, `URL`, `Request`), le reste passe ; refus du gestionnaire de Twitch dans un registre webpack simulé, seulement quand ses dépendances sont là ; refus de Twitch gardé, refus refait après remise à zéro ; registre d'extension qui plante ; rythme ralenti après 2 minutes ; retour arrière, autres origines, cadres et double installation. |
+| `tests/alarm.test.cjs` | 6 | Alarme « pub ratée » (38.0.9) : étiquette de pub de Twitch visible 2 s, puis le rapport complet sans identifiant de la personne ; une alarme par apparition et au plus une par minute ; rien pour une étiquette vide, cachée, « sans pub » (Turbo), au nom trompeur ou dans le bandeau du script ; image rétrécie signalée, mais pas les bandes noires, un direct vertical ni le mini-lecteur ; indice du moteur reçu avec le rapport complet ; rien sans lecteur, ni pendant une coupure bloquée et 15 s après ; autres origines, cadres et double installation. |
 | `tests/native-xhr.cjs` | 88 (dont 4 groupes) | Filtre VOD dans Chrome et Edge, en pré-roll et en mid-roll : réponse XML vide avec les événements natifs, en-têtes, types de réponse, annulation, réutilisation, appels synchrones, CSP, coexistence, et pub à la pause en `fetch` à travers le crochet du moteur. |
-| `tests/live-engine.cjs` | 8 (dont 1 groupe) | Le moteur des directs de bout en bout face à un faux Twitch, sans Internet. Le Worker du lecteur est reconstruit par le script, avec tout son code. Il vérifie que :<ul><li>une playlist propre passe telle quelle ;</li><li>une pub est remplacée par un flux de secours propre, avec le bandeau et les lignes de console ;</li><li>la fin de pub est vue et le lecteur rechargé ;</li><li>quand tous les flux de secours ont des pubs, chaque segment de pub devient la vidéo vide du moteur ;</li><li>la pub qui rétrécit le stream est retirée, et reste en place avec le réglage `matteo12sa_blockShrinkAds = 'false'` ;</li><li>aucune demande ne sort du faux Twitch.</li></ul> |
+| `tests/live-engine.cjs` | 10 (dont 1 groupe) | Le moteur des directs de bout en bout face à un faux Twitch, sans Internet. Le Worker du lecteur est reconstruit par le script, avec tout son code. Il vérifie que :<ul><li>une playlist propre passe telle quelle ;</li><li>une pub est remplacée par un flux de secours propre, avec le bandeau et les lignes de console ;</li><li>la fin de pub est vue et le lecteur rechargé ;</li><li>quand tous les flux de secours ont des pubs, chaque segment de pub devient la vidéo vide du moteur ;</li><li>la pub qui rétrécit le stream est retirée, et reste en place avec le réglage `matteo12sa_blockShrinkAds = 'false'` ;</li><li>aucune demande ne sort du faux Twitch, et aucune alarme « pub ratée » ne sonne pendant ces étapes normales ;</li><li>des segments de pub sous une annonce inconnue, puis une étiquette de pub sur la page, font sonner l'alarme (38.0.9).</li></ul> |
 
 Vérification que ces tests attrapent de vrais défauts : la 38.0.5 échoue au faux Twitch quand tous les flux de secours ont des pubs, car elle en garde un avec pub (défaut corrigé en 38.0.6). La 38.0.6 échoue sur la pub qui rétrécit, dont le retrait date de la 38.0.7. Deux copies cassées exprès (détection des pubs coupée, vidéo vide coupée) échouent chacune exactement à l'endroit cassé.
 

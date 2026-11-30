@@ -46,11 +46,14 @@ const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '
 //      respected by the dead-player check; the never-matching "twitch-trigger" signifier is removed;
 //  12. 38.0.8: the user's mute is read on the player's own video, including at hard-reload time; the recycled-video
 //      restore stamps only that video and leaves it muted when the user muted it; Space and the arrows count as
-//      player input only when nothing else has the focus.
+//      player input only when nothing else has the focus;
+//  13. 38.0.9: missed-ad alarm, playlist side: segments that are not live in a live playlist with no known ad marker are
+//      sent to the page (message MissedAdAlarm, then a window event) for the alarm's report (approach of Helli24/
+//      TwitchAdSolutions); nothing is blocked by it. The version is exposed for that report.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        'efaa7a86c1eceb6a00d019b99f8870d4cd6c072ceb2e707ab952bc893809e11c');
+        'bd51febdccb17b70c6b857ef7db509eb234a8f5eeb037f4f98e16944991e5f4f');
     // No direct console call is left in the engine: everything is tagged.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     assert.ok(body.includes('${vaftLog.toString()}'));
@@ -559,4 +562,36 @@ test('user input: a mute set by the user survives the next reload, a Twitch mute
     assert.equal(legacySource.split('playerBufferState.userPausedByInput = false;// MATTEO12SA').length - 1, 3);
     assert.match(legacySource, /playerBufferState\.userPausedByInput = false;\/\/ MATTEO12SA/);
     assert.equal(legacySource.split('trackUserInput();// MATTEO12SA').length, 2);
+});
+
+// 38.0.9: missed-ad alarm, playlist side. Its wiring into the real worker is checked in live-engine.cjs.
+test('missed-ad alarm: segments that are not live, with no known ad marker, are reported at most once a minute', () => {
+    const fn = grab('reportUnmarkedAdSegments');
+    assert.ok(fn, 'reportUnmarkedAdSegments not found');
+    const clock = { now: 1000000 };
+    const logs = [];
+    const posted = [];
+    const context = vm.createContext({ Date: { now: () => clock.now }, Set, vaftLog: (text, level) => logs.push((level || 'debug') + ': ' + text),
+        postMessage: message => posted.push(message), KnownNonAdSignifiers: ['twitch-session', 'twitch-stream-source', 'twitch-ad-quartile', 'twitch-assignment', 'twitch-maf-ad', 'twitch-trigger'] });
+    vm.runInContext(fn, context);
+    const report = (text, info) => vm.runInContext('reportUnmarkedAdSegments', context)(text, info);
+    // Shape of a real live playlist (measured on 30 Nov 2026: 999 segments out of 999 titled "live").
+    const live = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:5', '#EXT-X-DATERANGE:ID="s",CLASS="twitch-stream-source",START-DATE="x"',
+        '#EXTINF:2.000,live', 'https://cdn.example/a.ts', '#EXTINF:2.002,live', 'https://cdn.example/b.ts'].join('\n');
+    const info = { ChannelName: 'somechannel' };
+    report(live, info);
+    report(live.replace(/\n/g, '\r\n'), info);
+    assert.deepEqual(posted, [], 'a normal live playlist, LF or CRLF, says nothing');
+    const unmarked = live + '\n#EXT-X-DATERANGE:ID="new",CLASS="twitch-new-ad-kind",START-DATE="y"\n#EXTINF:2.000,Amazon|123|abc\nhttps://cdn.example/c.ts\n#EXTINF:2.000,\nhttps://cdn.example/d.ts';
+    report(unmarked, info);
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].key, 'MissedAdAlarm');
+    // The clue: what is not live, and only the markers the script does not know (the new one), not the usual ones.
+    assert.equal(posted[0].clue, 'la playlist de somechannel a des segments qui ne sont pas du direct, sans annonce de pub connue du script (titres : Amazon|…, (sans titre) ; annonces inconnues : twitch-new-ad-kind)');
+    assert.doesNotMatch(posted[0].clue, /123|abc/, 'the rest of a title (identifiers) is not sent');
+    // At most once a minute per stream.
+    clock.now += 30000; report(unmarked, info); assert.equal(posted.length, 1);
+    clock.now += 31000; report(unmarked, info); assert.equal(posted.length, 2);
+    // The page side: the engine forwards the clue as a window event for the alarm (checked at work in live-engine.cjs).
+    assert.ok(legacySource.includes("window.dispatchEvent(new CustomEvent('matteo12sa-missed-ad', { detail: String(e.data.clue) }));"));
 });

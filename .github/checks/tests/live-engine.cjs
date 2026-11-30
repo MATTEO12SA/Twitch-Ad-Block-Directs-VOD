@@ -21,7 +21,8 @@ const EDGE = 'https://video-edge.fixture.abs.hls.ttvnw.net/v1/segment/';
 // Fake Twitch: what each server answers, switched by the test between phases.
 function fakeTwitch() {
     // served: last body per media playlist URL (the main one the player polls, and the backups the engine reads).
-    const state = { mainAds: false, backupAds: false, maf: false, seq: 1000, gql: [], served: {}, unknown: [] };
+    // unmarked: ad segments in the live playlist without any known ad marker (a marker Twitch would have renamed).
+    const state = { mainAds: false, backupAds: false, maf: false, unmarked: false, seq: 1000, gql: [], served: {}, unknown: [] };
     const now = () => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + state.seq * 2000).toISOString();
     const master = kind => ['#EXTM3U',
         '#EXT-X-TWITCH-INFO:NODE="fixture",SERVER-TIME="1795990000.000",USER-IP="0.0.0.0"',
@@ -42,10 +43,14 @@ function fakeTwitch() {
         if (state.maf) {
             lines.push('#EXT-X-DATERANGE:ID="maf-ad-' + state.seq + '",CLASS="twitch-maf-ad",START-DATE="' + now() + '",PLANNED-DURATION=60.000,END-ON-NEXT=YES,X-TTV-MAF-AD-PRIMARY-POD="6"');
         }
+        if (state.unmarked && !withAds) {
+            lines.push('#EXT-X-DATERANGE:ID="renamed-' + state.seq + '",CLASS="twitch-renamed-ad",START-DATE="' + now() + '",DURATION=30.000');
+        }
         for (let k = 0; k < 4; k++) {
+            const ad = withAds || (state.unmarked && k >= 2);
             lines.push('#EXT-X-PROGRAM-DATE-TIME:' + now());
-            lines.push(withAds ? '#EXTINF:2.000,Amazon|fixture' : '#EXTINF:2.000,live');
-            lines.push(EDGE + (withAds ? 'ad-' : 'live-') + (state.seq + k) + '.ts');
+            lines.push(ad ? '#EXTINF:2.000,Amazon|fixture' : '#EXTINF:2.000,live');
+            lines.push(EDGE + (ad ? 'ad-' : 'live-') + (state.seq + k) + '.ts');
         }
         return lines.join('\n') + '\n';
     };
@@ -269,9 +274,44 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             }
         });
 
-        await t.test('no page error and no request outside the fake Twitch', async () => {
+        await t.test('no page error, no request outside the fake Twitch, and no missed-ad alarm so far', async () => {
             assert.deepEqual(fake.pageErrors, []);
             assert.deepEqual(twitch.state.unknown, []);
+            assert.ok(!fake.consoleLines.some(l => /^Une pub semble passer/.test(l)), 'no false alarm:\n' + fake.consoleLines.join('\n'));
+        });
+
+        await t.test('missed-ad alarm: ad segments with an unknown marker are reported, and left as they are', async () => {
+            twitch.state.unmarked = true;
+            try {
+                const leaked = await fake.poll();
+                assert.equal(leaked.text, twitch.state.served[leaked.url], 'detection only: the playlist reaches the player as served');
+                // The worker's clue reaches the page's alarm, which writes the whole report.
+                await fake.expectLine(/^Une pub semble passer sans être bloquée : copie ces lignes pour la signaler$/);
+                await fake.expectLine(/^Indice : la playlist de fixture_channel a des segments qui ne sont pas du direct, sans annonce de pub connue du script \(titres : Amazon\|… ; annonces inconnues : twitch-renamed-ad\)$/);
+                await fake.expectLine(/^Page : direct \/fixture_channel — script \d+\.\d+\.\d+ — coupure pub gérée par le script : non — pubs fixes : /);
+            } finally {
+                twitch.state.unmarked = false;
+            }
+        });
+
+        await t.test('missed-ad alarm: Twitch\'s ad label on the page is reported with the details', async () => {
+            // Twitch's player box (the alarm only watches a page with a player), with its ad label inside.
+            await fake.page.evaluate(() => {
+                const player = document.createElement('div');
+                player.className = 'video-player';
+                player.style.cssText = 'width:640px;height:360px';
+                const label = document.createElement('div');
+                label.setAttribute('data-a-target', 'video-ad-label');
+                label.textContent = 'Pub';
+                player.appendChild(label);
+                document.body.appendChild(player);
+            });
+            // Shown after the label has held 2 s (checked once a second, so up to 3 s); each line of the report arrives on its own.
+            const label = /^Indice : étiquette de pub de Twitch affichée \(video-ad-label : « Pub »\)$/;
+            assert.ok(await fake.waitForLine(label, 6000), 'console line ' + label + ' expected; console:\n' + fake.consoleLines.join('\n'));
+            await fake.expectLine(/^Page : direct \/fixture_channel — script \S+ — coupure pub gérée par le script : non — pubs fixes : /);
+            await fake.expectLine(/^Vidéos sur la page : /);
+            await fake.expectLine(/^Demandes de pub parties ces 2 dernières minutes : /);
         });
 
         await t.test('opt-out: with matteo12sa_blockShrinkAds = false the marker reaches the player', async () => {

@@ -6,10 +6,12 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const { clientAdsSource } = require('./helpers.cjs');
-function clientAdsRealm({ href = 'https://www.twitch.tv/fixture_channel', framed = false, storage = {} } = {}) {
+// player: whether the page has Twitch's player box (the "manager not found" warning is shown only then).
+function clientAdsRealm({ href = 'https://www.twitch.tv/fixture_channel', framed = false, storage = {}, player = false } = {}) {
     const timers = [];
     const logs = [];
     const fetchCalls = [];
+    const page = { player };
     const window = { location: new URL(href) };
     window.self = window;
     window.top = framed ? {} : window;
@@ -17,13 +19,16 @@ function clientAdsRealm({ href = 'https://www.twitch.tv/fixture_channel', framed
     window.fetch = pageFetch;
     const context = vm.createContext({
         window, URL, Request, Response, localStorage: { getItem: key => (key in storage ? storage[key] : null) },
+        document: { querySelector: selector => (selector === '.video-player' && page.player ? {} : null) },
         console: { log: (...args) => logs.push(args[3]) },
         setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }
     });
     const run = code => vm.runInContext(code, context);
     // Runs the pending tick of the module's search loop and returns the delay of the next one.
     const tick = () => { const next = timers.shift(); assert.ok(next, 'a tick is pending'); next.fn(); return timers[0]?.ms; };
-    return { window, pageFetch, fetchCalls, logs, timers, run, tick };
+    // 38.0.9: where the decline stands, as the missed-ad alarm reads it.
+    const state = () => window[Symbol.for('MATTEO12SA.vaft.displayAdsState')]?.state;
+    return { window, pageFetch, fetchCalls, logs, timers, run, tick, state, page };
 }
 // A webpack registry as Twitch's bundle exposes it, with made-up modules: 381494 holds the manager class and needs
 // module 12; 500 only names startProcessingRequests (a component that calls it), like Twitch's.
@@ -104,6 +109,7 @@ test('client-side ads: the manager is declined once its dependencies are there, 
     assert.equal(F.declineReason, 'player_size');
     assert.ok(!pack.ran().includes('500'), 'a module without both names is never run');
     assert.deepEqual(r.logs, ['Pubs fixes refusées à la source (dont la pub à la pause)']);
+    assert.equal(r.state(), 'refusées');
     // Checked every 5 s: nothing while it holds, declined again (journal only) after a reset.
     r.tick(); assert.equal(F.calls.length, 1);
     F.declineReason = null;
@@ -122,6 +128,7 @@ test('client-side ads: a decline by Twitch is kept, a decline that does not take
     turbo.tick();
     assert.deepEqual(pack.req('381494').F.calls, []);
     assert.equal(pack.req('381494').F.declineReason, 'turbo');
+    assert.equal(turbo.state(), 'refusées');
 
     const stuck = clientAdsRealm();
     const other = fakeWebpack(managerModules());
@@ -131,7 +138,9 @@ test('client-side ads: a decline by Twitch is kept, a decline that does not take
     stuck.run(clientAdsSource);
     stuck.tick(); stuck.tick();
     assert.equal(other.req('381494').F.calls.length, 1);
-    assert.deepEqual(stuck.logs, []);
+    // 38.0.9: shown in orange, once: Twitch changed something and display ads can come back.
+    assert.deepEqual(stuck.logs, ['Le refus des pubs fixes ne prend plus (Twitch a changé) : des pubs fixes peuvent passer (la pub à la pause reste bloquée)']);
+    assert.equal(stuck.state(), 'refus sans effet');
 });
 
 test('client-side ads: an extension registry that throws does not stop the search, the delay slows down after 2 min', () => {
@@ -149,9 +158,31 @@ test('client-side ads: an extension registry that throws does not stop the searc
     assert.equal(delay, 10000, 'every 10 s after 240 attempts');
     assert.deepEqual(pack.ran(), []);
     assert.equal(oddPushes, 1);
+    // No player on this page (a directory page, say): the miss stays in the detailed journal.
+    assert.deepEqual(r.logs, []);
+    assert.equal(r.state(), 'gestionnaire introuvable');
     pack.req.m['77'] = (e, t, n) => {};
     assert.equal(r.tick(), 5000);
     assert.equal(pack.req('381494').F.declineReason, 'player_size');
+    assert.equal(r.state(), 'refusées');
+
+    // With a player on the page, 2 min without the manager is shown: Twitch probably changed it.
+    const withPlayer = clientAdsRealm({ player: true });
+    withPlayer.window.webpackChunktwitch_twilight = fakeWebpack(managerModules({ needs: '77' })).queue;
+    withPlayer.run(clientAdsSource);
+    for (let i = 0; i < 239; i++) withPlayer.tick();
+    assert.deepEqual(withPlayer.logs, ['Le gestionnaire de pubs de Twitch reste introuvable : des pubs fixes peuvent passer (la pub à la pause reste bloquée)']);
+    withPlayer.tick(); withPlayer.tick();
+    assert.equal(withPlayer.logs.length, 1, 'once');
+    // A player opened later (after 2 min on a directory page): shown then, once.
+    const later = clientAdsRealm();
+    later.window.webpackChunktwitch_twilight = fakeWebpack(managerModules({ needs: '77' })).queue;
+    later.run(clientAdsSource);
+    for (let i = 0; i < 241; i++) later.tick();
+    assert.deepEqual(later.logs, []);
+    later.page.player = true;
+    later.tick(); later.tick();
+    assert.equal(later.logs.length, 1);
 });
 
 test('client-side ads: opt-out, other origins, frames and a second copy install nothing more', () => {
@@ -161,6 +192,9 @@ test('client-side ads: opt-out, other origins, frames and a second copy install 
         assert.equal(r.window.fetch, r.pageFetch);
         assert.equal(r.timers.length, 0);
     }
+    const optedOut = clientAdsRealm({ storage: { matteo12sa_blockDisplayAds: 'false' } });
+    optedOut.run(clientAdsSource);
+    assert.equal(optedOut.state(), 'désactivé par le réglage');
     const twice = clientAdsRealm();
     twice.run(clientAdsSource);
     const installed = twice.window.fetch;

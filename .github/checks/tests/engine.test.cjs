@@ -56,11 +56,25 @@ const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '
 //      of a new token on every poll, the last resort stays on the active type, and while every type carries ads no
 //      early reload and no loading-circle reload is made (KeepBackupSessions); a live media playlist no master
 //      registered gets an 'untracked-ads' reload when it carries ads, at most one per 30 s and two per 10 minutes,
-//      VOD playlists and the mini player's variants left alone (UntrackedReload). Each can be switched off.
+//      VOD playlists and the mini player's variants left alone (UntrackedReload). Each can be switched off;
+//  15. 38.1.1: stabilisation. The backup offset comes from EXT-X-TWITCH-LIVE-SEQUENCE, the same on every token, when
+//      the live segments open both playlists (Purple B-054, B-057, B-060), PROGRAM-DATE-TIME being only the fallback,
+//      and that tag is no longer shifted; nested frames are found with window.self !== window.top; the engine version
+//      is 9999 and any vaft already active makes it stand down (ryanbr 68.5.14 uses 100); a worker answer with status
+//      101/204/205/304 gets no body (ryanbr 68.5.13); the GQL timeout also covers the body and a body that is not JSON
+//      goes out as it is (xBandaku 68.5.8, 68.5.42); the worker-script cache keeps one entry; the player's video is
+//      looked for in the player box first (ryanbr 68.5.12); hasHadData is reset on a channel change; on "Auto" the
+//      quality playing is no longer saved as the viewer's choice before a reload (it became a fixed 720p60 after an
+//      ad); the copy of the player settings kept for reloads forgets a removed key; two error lines in French. Upstream code that never ran with this script's settings is removed: the CSAI
+//      fast path, the sticky CSAI path and its escape hatch (LastBreakUsedEscapeHatch is now LastBreakAllSourceAdLaden),
+//      the fallback player type, BackupSwapFirst, SoftReloadNoStrip and the 'post-ad' reload kind, SkipPlayerReloadOnHevc,
+//      AlwaysReloadPlayerOnAd, PlayerBufferingFix, PlayerBufferingDoPlayerReload, the preroll buffering check,
+//      IsAdStrippingEnabled, AllSegmentsAreAdSegments, the CSAI request counters and their XHR hook,
+//      window.reloadTwitchPlayer and window.allSegmentsAreAdSegments, with comments and log lines that named them.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        '123cedb3d50305711d5cd65b6b198c43f1eb501d10851e93d76701fe6e18ff8e');
+        '12965bce8195711c838dd290d3519ec550f8f75b03744739729ab944faab91ff');
     // No direct console call is left in the engine: everything is tagged.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     assert.ok(body.includes('${vaftLog.toString()}'));
@@ -76,6 +90,26 @@ test('live engine is upstream vaft 68.5.7 with only the documented changes', () 
     assert.equal(body.split('setTimeout(monitorPlayerBuffering, nextDelay)').length, 2);
     assert.ok(body.includes('clearTimeout(monitorPlayerBuffering.timer);\n' +
         '        monitorPlayerBuffering.timer = setTimeout(monitorPlayerBuffering, nextDelay);'));
+    // 38.1.1: the upstream code that never ran here is gone, settings, worker copies and page hooks included (its
+    // names stay only in the comments that say so).
+    const code = body.replace(/^\s*\/\/.*\n/gm, '').replace(/\/\/ MATTEO12SA.*$/gm, '');
+    assert.doesNotMatch(code, /BackupSwapFirst|SoftReloadNoStrip|SkipPlayerReloadOnHevc|AlwaysReloadPlayerOnAd|PlayerBufferingFix\b|PlayerBufferingDoPlayerReload|PlayerBufferingPrerollCheck|IsAdStrippingEnabled|AllSegmentsAreAdSegments|allSegmentsAreAdSegments|csaiRequestCounts|realXHROpen|reloadTwitchPlayer|FallbackPlayerType|fallbackM3u8|CsaiOnlyThisBreak|EscapeHatchFired|'post-ad'/);
+    assert.equal(body.split('XMLHttpRequest.prototype.open').length, 1, 'the engine no longer hooks XHR');
+    // 38.1.1: fixes, each at its place.
+    assert.ok(body.includes('try { _isNested = window.self !== window.top; } catch (_e) { _isNested = true; }'));
+    assert.ok(body.includes('const ourTwitchAdSolutionsVersion = 9999;'));
+    assert.ok(body.includes("if (typeof window.twitchAdSolutionsVersion !== 'undefined') {// MATTEO12SA 38.1.1: any vaft, see above"));
+    assert.ok(body.includes('const nullBodyStatus = [101, 204, 205, 304].includes(responseData.status);'));
+    assert.ok(body.includes('new Response(nullBodyStatus ? null : responseData.body, {'));
+    assert.ok(body.includes('try { newBody = JSON.parse(init.body); } catch {}'));
+    assert.equal(body.split('playerBufferState.hasHadData = false;').length - 1, 1);
+    assert.ok(body.includes('for (const scope of playerRootDiv ? [playerRootDiv, document] : [document]) {'));
+    assert.ok(body.includes('const responseBody = await response.text();\n            clearTimeout(timeoutId);'));
+    assert.ok(body.includes('getWasmWorkerJs.cache = { url: twitchBlobUrl, text: text };'));
+    assert.ok(body.includes('try { autoQuality = player.isAutoQualityMode?.() === true || player.core?.state?.autoQualityMode === true; } catch {}\n' +
+        '                if (!autoQuality && player?.core?.state?.quality?.group) {'));
+    assert.doesNotMatch(body, /setAutoQualityMode/);
+    assert.ok(body.includes("localStorage.removeItem = maskAsNative(function(key) {\n                if (cachedValues.has(key)) {\n                    cachedValues.set(key, null);"));
 });
 
 test('engine logger: tag on every line, detailed journal hidden until it is switched on', () => {
@@ -270,7 +304,7 @@ test('recovery segments: fresh ones are replayed, old ones and an earlier break 
     assert.ok(logs.some(t => /Recovery segments are 31s old/.test(t)));
 
     // Break end empties the cache, so the next break starts without the previous break's segments.
-    const breakEnd = legacySource.match(/streamInfo\.IsShowingAd = false;\n[\s\S]*?\/\/ CSAI-only ad break/)?.[0] || '';
+    const breakEnd = legacySource.match(/streamInfo\.IsShowingAd = false;\n[\s\S]*?\/\/ No segments were stripped/)?.[0] || '';
     assert.match(breakEnd, /streamInfo\.RecoverySegments = \[\];/);
     assert.match(breakEnd, /streamInfo\.RecoveryStartSeq = undefined;/);
     assert.match(breakEnd, /streamInfo\.RecoverySegmentsAt = 0;/);
@@ -606,52 +640,72 @@ test('missed-ad alarm: segments that are not live, with no known ad marker, are 
 });
 
 // 38.1.0: a backup numbered below the live stream looks already played to the player (10 to 30 s frozen at ad start).
+// 38.1.1: the offset comes from EXT-X-TWITCH-LIVE-SEQUENCE (the same on every token), dates are only the fallback.
 // The whole break, with the real worker, is in live-engine.cjs.
-test('backup sequence alignment: the backup is renumbered onto the live numbering by its dates', () => {
+test('backup sequence alignment: renumbered by the live sequence, dates only as a fallback', () => {
     const pieces = ['getBackupSequenceOffset', 'shiftMediaSequence'].map(grab);
     assert.ok(pieces.every(Boolean), 'engine functions not found');
     const context = vm.createContext({});
     vm.runInContext(pieces.join('\n'), context);
-    const offsetOf = (live, backup) => vm.runInContext('getBackupSequenceOffset', context)(live, backup).offset;
+    const align = (live, backup) => vm.runInContext('getBackupSequenceOffset', context)(live, backup);
+    const measure = (live, backup) => { const { offset, method } = align(live, backup); return [offset, method]; };
     const shift = (text, offset) => vm.runInContext('shiftMediaSequence', context)(text, offset);
-    // Segment n of the live stream starts at T(n); 2 s segments, as on Twitch.
+    // Live moment n starts at T(n); 2 s segments, as on Twitch. A playlist lists `count` segments from moment `from`,
+    // numbered from `seq`; `live` is its EXT-X-TWITCH-LIVE-SEQUENCE (null: no tag); `ads`: indexes of ad segments;
+    // `skew`: ms added to its dates.
     const T = n => new Date(Date.UTC(2026, 11, 1, 12, 0, 0) + n * 2000).toISOString();
-    const playlist = (seq, fromSegment, count, extra = []) => ['#EXTM3U', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + seq,
-        '#EXT-X-TWITCH-LIVE-SEQUENCE:' + seq, ...extra,
-        ...Array.from({ length: count }, (_, k) => ['#EXT-X-PROGRAM-DATE-TIME:' + T(fromSegment + k), '#EXTINF:2.000,live', 'https://cdn.example/s' + (seq + k) + '.ts']).flat()].join('\n');
+    const playlist = ({ seq, from, count, live = from, ads = [], skew = 0 }) => ['#EXTM3U', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + seq,
+        ...(live === null ? [] : ['#EXT-X-TWITCH-LIVE-SEQUENCE:' + live]),
+        ...Array.from({ length: count }, (_, k) => ['#EXT-X-PROGRAM-DATE-TIME:' + new Date(Date.parse(T(from + k)) + skew).toISOString(),
+            ads.includes(k) ? '#EXTINF:2.000,Amazon|1' : '#EXTINF:2.000,live', 'https://cdn.example/s' + (seq + k) + '.ts']).flat()].join('\n');
 
-    // Live 1000..1003; the backup, read a moment later, has the moments 1001..1004 under the numbers 990..993.
-    const live = playlist(1000, 1000, 4);
-    const backup = playlist(990, 1001, 4);
-    assert.equal(offsetOf(live, backup), 11);
+    // The page's playlist numbers moments 500..505 as 1000..1005 and ends with 2 ad segments (a midroll in place of live
+    // ones); the backup, read a moment later, numbers moments 501..504 as 990..993 and dates them 1.6 s later (Purple
+    // B-054, B-057). The live sequence gives the exact offset: backup moment 501 must get the page's number 1001.
+    const page = playlist({ seq: 1000, from: 500, count: 6, ads: [4, 5] });
+    const backup = playlist({ seq: 990, from: 501, count: 4, skew: 1600 });
+    assert.deepEqual(measure(page, backup), [11, 'live-sequence']);
+    // By date with that 1.6 s skew the answer would be one too many (12): the player would get the same segment twice.
+    const noTag = text => text.replace(/#EXT-X-TWITCH-LIVE-SEQUENCE:\d+\n/, '');
+    assert.deepEqual(measure(noTag(page), noTag(backup)), [12, 'dates']);
+    // Without skew the date fallback agrees with the live sequence.
+    const plain = playlist({ seq: 990, from: 501, count: 4 });
+    assert.deepEqual(measure(noTag(page), noTag(plain)), [11, 'dates']);
+    // A break's playlist can list its ad segments first, and the tag then numbers the first live one (B-060: MEDIA-SEQUENCE
+    // 0, the tag 5570 at position 24): the live sequence is not used. Nor when there is no live segment at all.
+    const adsFirst = playlist({ seq: 0, from: 498, count: 6, live: 500, ads: [0, 1] });
+    assert.deepEqual(measure(adsFirst, plain), [-987, 'dates']);
+    const onlyAds = playlist({ seq: 0, from: 498, count: 3, live: 501, ads: [0, 1, 2] });
+    assert.deepEqual(measure(onlyAds, plain), [0, 'none']);
+    // Same numbering: nothing to do; no tag and no date: no change.
+    assert.equal(align(page, playlist({ seq: 1001, from: 501, count: 4 })).offset, 0);
+    assert.deepEqual(measure('#EXTM3U\n#EXTINF:2.000,live\nhttps://x/a.ts', backup), [0, 'none']);
+
+    // Renumbering: MEDIA-SEQUENCE moves, the live sequence stays (it is already the page's).
     const aligned = shift(backup, 11);
     assert.match(aligned, /#EXT-X-MEDIA-SEQUENCE:1001\n/);
-    assert.match(aligned, /#EXT-X-TWITCH-LIVE-SEQUENCE:1001\n/);
+    assert.match(aligned, /#EXT-X-TWITCH-LIVE-SEQUENCE:501\n/);
     assert.equal(aligned.split('\n').filter(l => l.startsWith('https://')).length, 4, 'no segment dropped');
-    // Same numbering: nothing to do, the text is returned as it is; a backup numbered above is moved down.
-    assert.equal(offsetOf(live, playlist(1001, 1001, 4)), 0);
     assert.equal(shift(backup, 0), backup);
-    assert.equal(offsetOf(live, playlist(1050, 1001, 4)), -49);
-    // Without dates there is no way to match the moments: no change.
-    assert.equal(offsetOf(live.replace(/#EXT-X-PROGRAM-DATE-TIME:.*\n/g, ''), backup), 0);
     assert.equal(shift('#EXTM3U\n#EXTINF:2.000,live\nhttps://cdn.example/x.ts', 5), '#EXTM3U\n#EXTINF:2.000,live\nhttps://cdn.example/x.ts');
 
-    // A number below 0 is impossible: the oldest segments go, the newest stays, the discontinuity count follows.
-    const low = playlist(2, 1, 4).replace('#EXTINF:2.000,live\nhttps://cdn.example/s3.ts', '#EXT-X-DISCONTINUITY\n#EXTINF:2.000,live\nhttps://cdn.example/s3.ts');
+    // A number below 0 is impossible: the oldest segments go, the newest stays; the live sequence and the discontinuity
+    // count move by what was dropped.
+    const low = playlist({ seq: 2, from: 1, count: 4, live: 41 }).replace('#EXTINF:2.000,live\nhttps://cdn.example/s3.ts', '#EXT-X-DISCONTINUITY\n#EXTINF:2.000,live\nhttps://cdn.example/s3.ts');
     const dropped = shift(low, -5);
-    assert.match(dropped, /#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n/);
+    assert.match(dropped, /#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n#EXT-X-TWITCH-LIVE-SEQUENCE:44\n/);
     assert.deepEqual(dropped.split('\n').filter(l => l.startsWith('https://')), ['https://cdn.example/s5.ts']);
     assert.equal(dropped.split('#EXTINF').length - 1, 1);
     assert.equal(dropped.split('#EXT-X-PROGRAM-DATE-TIME').length - 1, 1);
     // Low-latency parts of a dropped segment go with it.
-    const withParts = playlist(2, 1, 2).replace('#EXTINF:2.000,live\nhttps://cdn.example/s2.ts', '#EXT-X-PART:DURATION=1.000,URI="https://cdn.example/s2.part1.ts"\n#EXTINF:2.000,live\nhttps://cdn.example/s2.ts');
+    const withParts = playlist({ seq: 2, from: 1, count: 2 }).replace('#EXTINF:2.000,live\nhttps://cdn.example/s2.ts', '#EXT-X-PART:DURATION=1.000,URI="https://cdn.example/s2.part1.ts"\n#EXTINF:2.000,live\nhttps://cdn.example/s2.ts');
     assert.doesNotMatch(shift(withParts, -3), /s2\.part1/);
 
-    // Wiring: measured once per backup session and break, applied to every poll, reset at break end, switchable off.
-    // Measured again for a new backup session or a player reload (new live session).
+    // Wiring: measured once per backup session, player reload and break, applied to every poll, reset at break end,
+    // switchable off.
     assert.ok(legacySource.includes("const sessionKey = backupPlayerType + '@' + (streamInfo.BackupSessionStartedAt[backupPlayerType] || 0) + '@' + (streamInfo.LastPlayerReload || 0);"));
     assert.ok(legacySource.includes('backupM3u8 = shiftMediaSequence(backupM3u8, streamInfo.BackupSequenceOffset);'));
-    const breakEnd = legacySource.match(/streamInfo\.IsShowingAd = false;\n[\s\S]*?\/\/ CSAI-only ad break/)?.[0] || '';
+    const breakEnd = legacySource.match(/streamInfo\.IsShowingAd = false;\n[\s\S]*?\/\/ No segments were stripped/)?.[0] || '';
     assert.match(breakEnd, /streamInfo\.BackupSequenceKey = null;/);
     assert.ok(legacySource.includes("if (localStorage.getItem('matteo12sa_alignBackupSequence') === 'false') {"));
 });
@@ -672,7 +726,7 @@ test('backup sessions: an ad-laden session is kept for 60 s of ads, no reload wh
     assert.ok(legacySource.includes('if (earlyReloadDue && !streamInfo.AllBackupsAdLaden) {'));
     assert.ok(legacySource.includes('playerBufferState.allBackupsAdLaden = e.data.allBackupsAdLaden === true;'));
     assert.ok(legacySource.includes('playerBufferState.hasHadData && !playerBufferState.allBackupsAdLaden) {'));
-    const breakEnd = legacySource.match(/streamInfo\.IsShowingAd = false;\n[\s\S]*?\/\/ CSAI-only ad break/)?.[0] || '';
+    const breakEnd = legacySource.match(/streamInfo\.IsShowingAd = false;\n[\s\S]*?\/\/ No segments were stripped/)?.[0] || '';
     assert.match(breakEnd, /streamInfo\.AllBackupsAdLaden = false;/);
     assert.match(breakEnd, /streamInfo\.BackupSessionAdSince = Object\.create\(null\);/);
     assert.ok(legacySource.includes("if (localStorage.getItem('matteo12sa_keepBackupSessions') === 'false') {"));

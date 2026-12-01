@@ -1,5 +1,63 @@
 # Validation et contribution
 
+## Version 38.1.1 — 1er décembre 2026
+
+- Base : 38.1.0 (commit `d853a99`). Version de stabilisation : des corrections, et le retrait du code qui ne s'exécutait jamais (4008 → 3869 lignes).
+- **Moteur :**
+  - **Renumérotation du flux de secours** (`getBackupSequenceOffset`) : l'écart vient de `#EXT-X-TWITCH-LIVE-SEQUENCE`, le même numéro sur tous les jetons, quand les morceaux du direct ouvrent les deux playlists sans trou. Sinon `PROGRAM-DATE-TIME` sert de repli (arrondi vers le haut, 0,05 de tolérance), et sinon rien ne change. La méthode (`live-sequence`, `dates` ou `none`) est écrite dans la ligne de console. `#EXT-X-TWITCH-LIVE-SEQUENCE` n'est plus décalé. Mesures de Purple Adblock : B-054, B-057 (jusqu'à 1,6 s d'écart de dates entre flux), B-060 (playlist qui commence par des pubs).
+  - **Qualité « Auto »** :
+    - en « Auto » (`isAutoQualityMode()`), la qualité en cours n'est plus écrite dans `video-quality` avant un rechargement. Avant, « Auto » devenait une qualité fixe après la première pub ;
+    - le nouveau lecteur repart comme tout lecteur en « Auto » : 2 à 3 s en 360p, puis il remonte ;
+    - essayé et écarté : écrire la qualité en cours pour démarrer dessus, puis `setAutoQualityMode(true)`. Appelé juste après `setSrc`, il est écrasé par la qualité de départ (« Auto » perdu). Appelé 3 s après, il coupe l'image et le son 0,2 à 0,3 s, et 1 s onglet caché.
+  - **Copie des réglages du lecteur** (crochets `localStorage` de `video-quality`, `video-muted`, `volume`…) : `removeItem` met aussi la copie à jour. Avant, une clé effacée se lisait encore avec son ancienne valeur, et le rechargement suivant la réécrivait.
+  - **Petites préventions :**
+    - version 9999 et mise en veille dès qu'un autre vaft est actif ;
+    - cadres imbriqués détectés par `window.self !== window.top` ;
+    - pas de corps pour les statuts 101/204/205/304 (ryanbr 68.5.13) ;
+    - délai GQL étendu au corps, et corps non JSON transmis tel quel (xBandaku 68.5.8, 68.5.42) ;
+    - une seule copie du script du Worker en cache ;
+    - vidéo cherchée d'abord dans `.video-player` (ryanbr 68.5.12) ;
+    - `hasHadData` remis à zéro au changement de chaîne ;
+    - deux messages d'erreur en français.
+  - **Code mort retiré** : le chemin CSAI rapide, le chemin CSAI collant et sa sortie de secours (`LastBreakUsedEscapeHatch` devient `LastBreakAllSourceAdLaden`), le type de lecteur de repli, `BackupSwapFirst`, `SoftReloadNoStrip` et le rechargement `post-ad`, `SkipPlayerReloadOnHevc`, `AlwaysReloadPlayerOnAd`, `PlayerBufferingFix`, `PlayerBufferingDoPlayerReload`, le contrôle de mise en mémoire du pré-roll, `IsAdStrippingEnabled`, `AllSegmentsAreAdSegments`, les compteurs de demandes CSAI et leur crochet XHR, `window.reloadTwitchPlayer` et `window.allSegmentsAreAdSegments`.
+  - Corps du moteur : SHA-256 `12965bce8195711c838dd290d3519ec550f8f75b03744739729ab944faab91ff`.
+- **Tests :** 87 tests Node et 102 tests navigateur réussis. La 38.1.0 échoue aux deux nouvelles étapes du faux Twitch (renumérotation, copie des réglages) et réussit les 99 autres.
+  - `engine.test.cjs` :
+    - renumérotation par le numéro du direct, juste malgré 1,6 s d'écart de dates (les dates donnaient un morceau de trop) ;
+    - repli par les dates ; playlist qui commence par des pubs ; playlist qui n'a que des pubs ;
+    - aucun nom retiré dans le code ; chaque correction à sa place.
+  - Faux Twitch : le flux de secours a ses dates décalées de 1,6 s et la playlist du direct finit par des pubs. Le bon numéro doit arriver au lecteur.
+  - Faux Twitch, nouvelle étape : une qualité écrite puis effacée par la page se lit comme effacée, à travers la copie des réglages du script.
+  - `native-xhr.cjs` : le moteur n'ajoute plus de crochet XHR, dans les deux ordres de chargement.
+  - Outil des essais réels :
+    - nouveaux essais `qualite-auto` (« Auto » choisi dans le menu, puis une pub) et `qualite-480-auto` (480p enregistrée, puis « Auto » choisi dans le menu, puis une pub). Après la pub, le menu doit être sur « Auto », et le choix enregistré doit être le même qu'avant la pub, tel que Twitch le lit et tel que le navigateur le garde ;
+    - un rechargement du lecteur est un nouveau démarrage : 360p y est admise si elle commence dans les 2 s et finit dans les 6 s, comme la montée du démarrage, déjà admise.
+- **Essais réels** (`outils-test-twitch\lancer-tout.ps1`, journal détaillé activé) :
+  - 38.1.1, première version (dossier `2026-12-01_1540_v38.1.1-final`) : 33 OK sur 35.
+    - Deux échecs, `qualite-source` et `arriere-plan-long` : 2 à 3 s en 360p après chaque rechargement de fin de pub.
+    - Cause : en « Auto », le nouveau lecteur repart de 360p, comme au chargement d'une page. Ces deux essais écrivent `{"default":"chunked"}`, mais le lecteur de l'Edge des essais reste en « Auto » : ils ne testaient donc pas la qualité source.
+  - 38.1.0, mêmes essais, pour comparer (dossier `2026-12-01_1619_comparaison-38.1.0`) : 30 OK sur 31, un échec, `qualite-auto` (« Auto » devenu « 720p60 » fixe après la pub, choix enregistré `{"default":"720p60"}`).
+  - Essai de la remise sur « Auto » (dossiers `2026-12-01_1659_v38.1.1-auto`, `_1721_essai-A`, `_1725_essai-B`) :
+    - 3 s après le rechargement : plus de 360p, mais une pause de 0,2 à 0,3 s à chaque fois, et de 1 s onglet caché. Le choix enregistré restait `{"default":"720p60"}` à cause de la copie des réglages (corrigée) ;
+    - juste après `setSrc` : « Auto » perdu (menu sur 720p60).
+  - 38.1.0 sur `qualite-480-auto` (dossier `2026-12-01_1727_essai-38.1.0`) : échec, le menu est sur 720p60 après la pub.
+  - 38.1.1 finale (dossier `2026-12-01_1732_v38.1.1-finale`) : 34 OK sur 36.
+    - Deux échecs sur la chaîne tfue, à quelques minutes d'écart, sans aucune action du script (ni pub, ni rechargement, ni ligne de console) : `pause-direct` (direct en pause tout seul à 82 s) et `arriere-plan-long` (image arrêtée 8 s à 208 s, puis 360p le temps que Twitch remonte).
+    - Recontrôle (dossiers `2026-12-01_1813_recontrole-38.1.1` et `_1822_recontrole-38.1.0`, puis `pause-direct` relancé sur tfue) : les deux essais OK en 38.1.1, et `pause-direct` OK sur tfue en 38.1.1 comme en 38.1.0. C'était un passage difficile du flux de Twitch, pas le script.
+    - `qualite-auto` et `qualite-480-auto` OK : menu sur « Auto » après la pub, choix enregistré inchangé. La 38.1.0 échoue aux deux.
+- **Relectures :**
+  - `/code-review` (high) :
+    - corrigé : la version 101 ne mettait pas en veille un vaft de version plus haute, donc deux moteurs pouvaient tourner ensemble. Elle passe à 9999, avec la mise en veille dès qu'un vaft est présent ;
+    - corrigé : `hasHadData`, remis à zéro à chaque rechargement, bloquait le secours du lecteur bloqué. Il n'est plus remis à zéro qu'au changement de chaîne ;
+    - corrigé : la documentation des tests (cette section) ;
+    - laissé : le résultat `none` reste en cache pour la coupure. C'est voulu : le lecteur ne reçoit le flux de secours que pendant la coupure ;
+    - laissé : une ancienne `.video-player` encore dans la page passe en premier pour trouver la vidéo (cas rare).
+  - `/simplify` (4 relecteurs) :
+    - fonction `getPlayerRootDiv` partagée avec le bandeau ;
+    - cache du Worker à une seule entrée ;
+    - aides de test `measure()` et `sequenceOf(text, tag)`.
+    - Non repris : fusionner `getPlayerVideoElement` et `getOwnPlayerVideo` (cela changerait le comportement) ; partir du premier morceau du direct pour les playlists qui commencent par des pubs (idée pour la 38.2.0).
+
 ## Version 38.1.0 — 1er décembre 2026
 
 - Base : 38.0.9 (commit `4b1e515`). Reprises de Helli24/TwitchAdSolutions (68.8.0, 68.11.0, 68.13.0, 68.14.0) et xBandaku/TwitchAdSolutions (68.5.45), licence MIT, après une comparaison complète des trois scripts.
@@ -234,12 +292,12 @@ Les tests sont rangés par partie du script (refonte du 29 novembre 2026). Les d
 | Fichier | Tests | Ce qu'il prouve |
 |---|---|---|
 | `tests/release.test.cjs` | 1 | Nom, namespace, liens de mise à jour, `@grant none`, `@run-at document-start`, `@inject-into page`, aucune dépendance `@require`, version identique dans l'en-tête et dans la console, script lisible. |
-| `tests/engine.test.cjs` | 16 | Moteur vaft 68.5.7 avec seulement les changements documentés (empreinte SHA-256 et liste en tête du test), puis chaque correction MATTEO12SA en action : journal de la console, flux en pause gardé, démarrage tardif, qualité en arrière-plan, segments de secours, onglet caché, lecteur mort, rechargements, valeurs du code du Worker, pub qui rétrécit, son et pause de la personne, renumérotation du flux de secours, sessions de secours gardées, playlists non suivies (38.1.0). |
+| `tests/engine.test.cjs` | 16 | Moteur vaft 68.5.7 avec seulement les changements documentés (empreinte SHA-256 et liste en tête du test), puis chaque correction MATTEO12SA en action : journal de la console, flux en pause gardé, démarrage tardif, qualité en arrière-plan, segments de secours, onglet caché, lecteur mort, rechargements, valeurs du code du Worker, pub qui rétrécit, son et pause de la personne, renumérotation du flux de secours, sessions de secours gardées, playlists non suivies (38.1.0), renumérotation par le numéro du direct et code mort retiré (38.1.1). |
 | `tests/vod.test.cjs` | 59 | Filtre VOD : identique au complément validé à ses changements documentés près, VAST vide pour le pré-roll et le mid-roll des archives et highlights, 27 formes de demande laissées intactes, page de chaîne, navigation, iframe, origines, coexistence avec l'ancien complément, console. |
 | `tests/client-ads.test.cjs` | 5 | Pubs fixes : 204 vide pour la pub à la pause (chaîne, `URL`, `Request`), le reste passe ; refus du gestionnaire de Twitch dans un registre webpack simulé, seulement quand ses dépendances sont là ; refus de Twitch gardé, refus refait après remise à zéro ; registre d'extension qui plante ; rythme ralenti après 2 minutes ; retour arrière, autres origines, cadres et double installation. |
 | `tests/alarm.test.cjs` | 6 | Alarme « pub ratée » (38.0.9) : étiquette de pub de Twitch visible 2 s, puis le rapport complet sans identifiant de la personne ; une alarme par apparition et au plus une par minute ; rien pour une étiquette vide, cachée, « sans pub » (Turbo), au nom trompeur ou dans le bandeau du script ; image rétrécie signalée, mais pas les bandes noires, un direct vertical ni le mini-lecteur ; indice du moteur reçu avec le rapport complet ; rien sans lecteur, ni pendant une coupure bloquée et 15 s après ; autres origines, cadres et double installation. |
 | `tests/native-xhr.cjs` | 88 (dont 4 groupes) | Filtre VOD dans Chrome et Edge, en pré-roll et en mid-roll : réponse XML vide avec les événements natifs, en-têtes, types de réponse, annulation, réutilisation, appels synchrones, CSP, coexistence, et pub à la pause en `fetch` à travers le crochet du moteur. |
-| `tests/live-engine.cjs` | 13 (dont 1 groupe) | Le moteur des directs de bout en bout face à un faux Twitch, sans Internet. Le Worker du lecteur est reconstruit par le script, avec tout son code. Il vérifie que :<ul><li>une playlist propre passe telle quelle ;</li><li>une pub est remplacée par un flux de secours propre, avec le bandeau et les lignes de console ;</li><li>la fin de pub est vue et le lecteur rechargé ;</li><li>un flux de secours numéroté plus bas que le direct arrive au lecteur avec la numérotation du direct (38.1.0) ;</li><li>quand tous les flux de secours ont des pubs, chaque segment de pub devient la vidéo vide du moteur, sans nouveau jeton ni rechargement pendant la pub (38.1.0) ;</li><li>une playlist non suivie avec pub fait recharger le lecteur, une VOD et le mini-lecteur non (38.1.0) ;</li><li>la pub qui rétrécit le stream est retirée, et reste en place avec le réglage `matteo12sa_blockShrinkAds = 'false'` ;</li><li>aucune demande ne sort du faux Twitch, et aucune alarme « pub ratée » ne sonne pendant ces étapes normales ;</li><li>des segments de pub sous une annonce inconnue, puis une étiquette de pub sur la page, font sonner l'alarme (38.0.9).</li></ul> |
+| `tests/live-engine.cjs` | 14 (dont 1 groupe) | Le moteur des directs de bout en bout face à un faux Twitch, sans Internet. Le Worker du lecteur est reconstruit par le script, avec tout son code. Il vérifie que :<ul><li>une playlist propre passe telle quelle ;</li><li>une pub est remplacée par un flux de secours propre, avec le bandeau et les lignes de console ;</li><li>la fin de pub est vue et le lecteur rechargé ;</li><li>un flux de secours numéroté plus bas que le direct arrive au lecteur avec la numérotation du direct (38.1.0), même avec ses dates décalées de 1,6 s et une playlist du direct qui finit par des pubs (38.1.1) ;</li><li>quand tous les flux de secours ont des pubs, chaque segment de pub devient la vidéo vide du moteur, sans nouveau jeton ni rechargement pendant la pub (38.1.0) ;</li><li>une playlist non suivie avec pub fait recharger le lecteur, une VOD et le mini-lecteur non (38.1.0) ;</li><li>une qualité écrite puis effacée par la page se lit comme effacée, à travers la copie des réglages du script (38.1.1) ;</li><li>la pub qui rétrécit le stream est retirée, et reste en place avec le réglage `matteo12sa_blockShrinkAds = 'false'` ;</li><li>aucune demande ne sort du faux Twitch, et aucune alarme « pub ratée » ne sonne pendant ces étapes normales ;</li><li>des segments de pub sous une annonce inconnue, puis une étiquette de pub sur la page, font sonner l'alarme (38.0.9).</li></ul> |
 
 Vérification que ces tests attrapent de vrais défauts : la 38.0.5 échoue au faux Twitch quand tous les flux de secours ont des pubs, car elle en garde un avec pub (défaut corrigé en 38.0.6). La 38.0.6 échoue sur la pub qui rétrécit, dont le retrait date de la 38.0.7. Deux copies cassées exprès (détection des pubs coupée, vidéo vide coupée) échouent chacune exactement à l'endroit cassé.
 

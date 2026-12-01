@@ -22,8 +22,11 @@ const EDGE = 'https://video-edge.fixture.abs.hls.ttvnw.net/v1/segment/';
 function fakeTwitch() {
     // served: last body per media playlist URL (the main one the player polls, and the backups the engine reads).
     // unmarked: ad segments in the live playlist without any known ad marker (a marker Twitch would have renamed).
-    // backupBehind: the backup playlists number the same moments this much lower than the live one (38.1.0).
-    const state = { mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, seq: 1000, gql: [], served: {}, unknown: [] };
+    // backupBehind: the backup playlists number the same moments this much lower than the live one (38.1.0); their
+    // EXT-X-TWITCH-LIVE-SEQUENCE stays the same on every token (Purple B-054). backupSkewMs: added to the backups' dates
+    // (38.1.1: the page dates a segment up to 1.6 s apart from the backups after stitched breaks, B-057).
+    // mainAdsFrom: the ad segments of the live playlist start at this index (a midroll at the end of the playlist).
+    const state = { mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, backupSkewMs: 0, mainAdsFrom: 0, seq: 1000, gql: [], served: {}, unknown: [] };
     // Segment n of the stream starts at now(n): 2 s segments, the date the playlists give for each one.
     const now = (k = 0) => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + (state.seq + k) * 2000).toISOString();
     const master = kind => ['#EXTM3U',
@@ -34,9 +37,9 @@ function fakeTwitch() {
         '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p60",NAME="720p60",AUTOSELECT=YES,DEFAULT=YES',
         '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="720p60",FRAME-RATE=60.000',
         WEAVER + kind + '-720p60.m3u8', ''].join('\n');
-    const media = (withAds, behind = 0) => {
+    const media = (withAds, { behind = 0, skewMs = 0, adsFrom = 0 } = {}) => {
         const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + (state.seq - behind),
-            '#EXT-X-TWITCH-LIVE-SEQUENCE:' + (state.seq - behind),
+            '#EXT-X-TWITCH-LIVE-SEQUENCE:' + state.seq,
             '#EXT-X-DATERANGE:ID="source-' + state.seq + '",CLASS="twitch-stream-source",START-DATE="' + now() + '",END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="live"'];
         if (withAds) {
             lines.push('#EXT-X-DATERANGE:ID="stitched-ad-' + state.seq + '",CLASS="twitch-stitched-ad",START-DATE="' + now() + '",DURATION=30.000,' +
@@ -49,8 +52,8 @@ function fakeTwitch() {
             lines.push('#EXT-X-DATERANGE:ID="renamed-' + state.seq + '",CLASS="twitch-renamed-ad",START-DATE="' + now() + '",DURATION=30.000');
         }
         for (let k = 0; k < 4; k++) {
-            const ad = withAds || (state.unmarked && k >= 2);
-            lines.push('#EXT-X-PROGRAM-DATE-TIME:' + now(k));
+            const ad = (withAds && k >= adsFrom) || (state.unmarked && k >= 2);
+            lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(Date.parse(now(k)) + skewMs).toISOString());
             lines.push(ad ? '#EXTINF:2.000,Amazon|fixture' : '#EXTINF:2.000,live');
             lines.push(EDGE + (ad ? 'ad-' : 'live-') + (state.seq + k) + '.ts');
         }
@@ -75,7 +78,8 @@ function fakeTwitch() {
             if (untracked) return reply(untrackedMedia(untracked));
             const backup = url.pathname.includes('/backup-');
             state.seq += 1;
-            const body = media(backup ? state.backupAds : state.mainAds, backup ? state.backupBehind : 0);
+            const body = backup ? media(state.backupAds, { behind: state.backupBehind, skewMs: state.backupSkewMs })
+                : media(state.mainAds, { adsFrom: state.mainAdsFrom });
             state.served[url.href] = body;
             return reply(body);
         }
@@ -133,7 +137,7 @@ self.addEventListener('message', async (event) => {
 
 const segments = text => text.split('\n').filter(l => l.startsWith('https://'));
 const allLive = text => segments(text).length > 0 && segments(text).every(s => s.includes('/live-'));
-const sequenceOf = text => Number(text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/)?.[1]);
+const sequenceOf = (text, tag = 'MEDIA-SEQUENCE') => Number(text.match(new RegExp('#EXT-X-' + tag + ':(\\d+)'))?.[1]);
 // The backup body the fake served for a playlist the player received (same segments).
 const servedBackupFor = (twitch, text) => Object.entries(twitch.state.served)
     .find(([url, body]) => url.includes('/backup-') && segments(body).join() === segments(text).join())?.[1];
@@ -256,9 +260,13 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             await fake.expectLine(/^Fin de la pub/);
         });
 
-        await t.test('a backup numbered below the live stream is renumbered onto it, the same way on every poll', async () => {
+        await t.test('a backup numbered below the live stream is renumbered onto it by the live sequence, the same way on every poll', async () => {
             await fake.pause(1600);
+            // A midroll that starts after 2 live segments; the backups number the stream 10 lower and date it 1.6 s later
+            // (by date, 38.1.0 gave them one number too many).
             twitch.state.backupBehind = 10;
+            twitch.state.backupSkewMs = 1600;
+            twitch.state.mainAdsFrom = 2;
             twitch.state.mainAds = true;
             try {
                 for (let i = 0; i < 3; i++) {
@@ -269,11 +277,14 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                     assert.ok(served, 'the backup the player got was served by the fake');
                     // The fake numbers the backup 10 lower for the same moments: the player gets the live numbering back.
                     assert.equal(sequenceOf(during.text), sequenceOf(served) + 10, 'poll ' + (i + 1) + ':\n' + during.text);
-                    assert.match(during.text, new RegExp('#EXT-X-TWITCH-LIVE-SEQUENCE:' + (sequenceOf(served) + 10) + '\\n'));
+                    // Twitch's live sequence is already the page's: it stays as served (38.1.0 moved it too).
+                    assert.equal(sequenceOf(during.text, 'TWITCH-LIVE-SEQUENCE'), sequenceOf(served, 'TWITCH-LIVE-SEQUENCE'));
                 }
             } finally {
                 twitch.state.mainAds = false;
                 twitch.state.backupBehind = 0;
+                twitch.state.backupSkewMs = 0;
+                twitch.state.mainAdsFrom = 0;
                 await fake.pollUntilBreakEnds();
             }
         });
@@ -348,6 +359,23 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             await fake.fetchText(WEAVER + 'stray-chunked.m3u8');
             const reloads = (await fake.messages(from)).filter(m => m.key === 'ReloadPlayer');
             assert.deepEqual(reloads.map(m => m.kind), ['untracked-ads'], 'one reload, not a second one within 30 s');
+        });
+
+        await t.test('a player setting the page removes reads as removed, through the script\'s copy of those settings (38.1.1)', async () => {
+            // The script keeps a copy of video-quality and the like for player reloads: before 38.1.1 a removed quality
+            // still read as the old one, and the next reload saved it back.
+            const read = await fake.page.evaluate(() => {
+                localStorage.setItem('video-quality', '{"default":"720p60"}');
+                const written = localStorage.getItem('video-quality');
+                localStorage.removeItem('video-quality');
+                return {
+                    copied: localStorage.getItem !== Storage.prototype.getItem,
+                    written,
+                    afterRemove: localStorage.getItem('video-quality'),
+                    stored: Storage.prototype.getItem.call(localStorage, 'video-quality')
+                };
+            });
+            assert.deepEqual(read, { copied: true, written: '{"default":"720p60"}', afterRemove: null, stored: null });
         });
 
         await t.test('no page error, no request outside the fake Twitch, and no missed-ad alarm so far', async () => {

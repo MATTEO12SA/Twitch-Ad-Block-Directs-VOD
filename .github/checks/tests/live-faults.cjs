@@ -100,9 +100,9 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             } finally { await fake.close(); }
         });
 
-        // Found by this test (Dec 2026): the search that outlived its break strips its old playlist on the live stream's
-        // state, so the stripping flag stays on after the break and a second, needless reload is asked.
-        await t.test('a break that ends while a backup search is still running does not come back', { todo: 'bug found by this test: a second reload, and the stripping flag left on after the break' }, async () => {
+        // Found by this test (Dec 2026), fixed in 38.1.2: the search that outlived its break stripped its old playlist on
+        // the live stream's state, so the stripping flag stayed on after the break and a second, needless reload was asked.
+        await t.test('a break that ends while a backup search is still running does not come back', async () => {
             const fake = await open();
             try {
                 fake.twitch.state.mainAds = true;

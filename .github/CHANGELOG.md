@@ -1,5 +1,13 @@
 # Journal des versions
 
+## 38.1.2 — 1er décembre 2026
+
+Une seule correction, trouvée par la nouvelle batterie de tests.
+
+- **Pas de second rechargement après une pub :**
+  - Le problème : quand la recherche d'un flux de secours prenait du temps (réseau ou serveur de Twitch lent) et ne finissait qu'après la fin de la pub, le script traitait encore sa vieille playlist comme une pub. Il rechargeait le lecteur une seconde fois pour rien (une coupure d'environ 1 seconde) et restait en mode « pub en cours » en coulisse. Aucune pub n'était montrée.
+  - La correction : une recherche qui finit après la pub ne change plus l'état du direct. Les pubs de sa vieille playlist sont quand même vidées pour le lecteur.
+
 ## 38.1.1 — 1er décembre 2026
 
 Version de stabilisation : des corrections, aucune nouvelle fonction, et le retrait de tout le code qui ne servait jamais (le script passe de 4008 à 3869 lignes).

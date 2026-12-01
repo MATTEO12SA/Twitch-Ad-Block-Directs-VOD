@@ -131,6 +131,9 @@ const pollOnce = async () => {
 };
 self.addEventListener('message', async (event) => {
     const data = event.data || {};
+    // Each answer carries the number of the request it answers: a slow poll the test did not wait for cannot answer the
+    // next one.
+    const postMessage = message => self.postMessage(Object.assign(message, { id: data.id }));
     if (data.key === 'fixture-segments') {
         const out = [];
         for (const url of data.urls) {
@@ -164,7 +167,7 @@ self.addEventListener('message', async (event) => {
         self.mediaUrl = null;
         postMessage({ key: 'fixture-used' });
     } else if (data.key === 'fixture-post') {
-        postMessage(data.message);
+        self.postMessage(data.message);
     }
 });`;
 
@@ -211,13 +214,15 @@ async function openFakeTwitch(browser, script, { storage = {}, before = [], page
     await page.waitForFunction(() => window.__fixture && window.__fixture.worker);
     const ask = (message, answers, ms = 15000) => page.evaluate(({ message, answers, ms }) => new Promise(resolve => {
         const { worker } = window.__fixture;
+        // Only the answer to this request: one the test did not wait for (a slow poll) may arrive meanwhile.
+        const id = window.__fixture.asked = (window.__fixture.asked || 0) + 1;
         const done = e => {
-            if (!answers.includes(e.data?.key)) return;
+            if (!answers.includes(e.data?.key) || e.data.id !== id) return;
             worker.removeEventListener('message', done);
             resolve(e.data);
         };
         worker.addEventListener('message', done);
-        worker.postMessage(message);
+        worker.postMessage(Object.assign({}, message, { id }));
         // A worker the engine broke never answers: give up with an answer the checks can report.
         setTimeout(() => { worker.removeEventListener('message', done); resolve({ key: 'fixture-timeout', text: 'no answer from the player worker in ' + ms / 1000 + ' s', out: [] }); }, ms);
     }), { message, answers, ms });

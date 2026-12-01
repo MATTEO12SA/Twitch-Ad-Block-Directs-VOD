@@ -70,11 +70,14 @@ const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '
 //      the fallback player type, BackupSwapFirst, SoftReloadNoStrip and the 'post-ad' reload kind, SkipPlayerReloadOnHevc,
 //      AlwaysReloadPlayerOnAd, PlayerBufferingFix, PlayerBufferingDoPlayerReload, the preroll buffering check,
 //      IsAdStrippingEnabled, AllSegmentsAreAdSegments, the CSAI request counters and their XHR hook,
-//      window.reloadTwitchPlayer and window.allSegmentsAreAdSegments, with comments and log lines that named them.
+//      window.reloadTwitchPlayer and window.allSegmentsAreAdSegments, with comments and log lines that named them;
+//  16. 38.1.2: a backup search that ends after its break (a later poll ended it meanwhile) blanks the ads of its old
+//      playlist on a copy of the stream's state and returns: it no longer leaves the stripping flag on after the break
+//      nor asks a second reload (found by live-faults.cjs).
 test('live engine is upstream vaft 68.5.7 with only the documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        '12965bce8195711c838dd290d3519ec550f8f75b03744739729ab944faab91ff');
+        'e2503c4f318445c7d28ba984fa428545af28103ac390491f4571b5281c9fafd5');
     // No direct console call is left in the engine: every line goes through vaftLog and carries the MATTEO12SA tag.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     // Test overhaul (Dec 2026): no other line of this test reads the code's text. The fingerprint above already changes

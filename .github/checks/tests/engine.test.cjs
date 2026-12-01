@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const vm = require('node:vm');
-const { legacySource } = require('./helpers.cjs');
+const { legacySource, isMutant } = require('./helpers.cjs');
 // A top-level function of the live engine (4-space indent), as written in the script.
 const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '\\([^)]*\\) \\{\\n[\\s\\S]*?\\n    \\}\\n'))?.[0];
 
@@ -71,45 +71,15 @@ const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '
 //      AlwaysReloadPlayerOnAd, PlayerBufferingFix, PlayerBufferingDoPlayerReload, the preroll buffering check,
 //      IsAdStrippingEnabled, AllSegmentsAreAdSegments, the CSAI request counters and their XHR hook,
 //      window.reloadTwitchPlayer and window.allSegmentsAreAdSegments, with comments and log lines that named them.
-test('live engine is upstream vaft 68.5.7 with only the documented changes', () => {
+test('live engine is upstream vaft 68.5.7 with only the documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
         '12965bce8195711c838dd290d3519ec550f8f75b03744739729ab944faab91ff');
-    // No direct console call is left in the engine: everything is tagged.
+    // No direct console call is left in the engine: every line goes through vaftLog and carries the MATTEO12SA tag.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
-    assert.ok(body.includes('${vaftLog.toString()}'));
-    assert.equal(body.split('return processAfter(response);').length, 3);
-    assert.doesNotMatch(body, /^\s*processAfter\(response\);/m);
-    assert.ok(body.includes("if (url.includes('gql') && init && init.headers) {"));
-    assert.ok(body.includes('if (adHost && vid !== primaryVideo && playerBufferState.isLive) {'));
-    assert.doesNotMatch(body, /videos\[0\]/);
-    assert.doesNotMatch(body, /notifyAdComplete|DisableAdSpoofing|SpoofedAdIds|ClientSideAdEventHandling/);
-    assert.equal(body.split("adBlockDiv.P.textContent = 'Pub bloquée';").length, 2);
-    assert.equal(body.split('adBlockDiv.P.textContent = ').length, 2);
-    // Exactly one place schedules the monitor, and it cancels the pending tick first.
-    assert.equal(body.split('setTimeout(monitorPlayerBuffering, nextDelay)').length, 2);
-    assert.ok(body.includes('clearTimeout(monitorPlayerBuffering.timer);\n' +
-        '        monitorPlayerBuffering.timer = setTimeout(monitorPlayerBuffering, nextDelay);'));
-    // 38.1.1: the upstream code that never ran here is gone, settings, worker copies and page hooks included (its
-    // names stay only in the comments that say so).
-    const code = body.replace(/^\s*\/\/.*\n/gm, '').replace(/\/\/ MATTEO12SA.*$/gm, '');
-    assert.doesNotMatch(code, /BackupSwapFirst|SoftReloadNoStrip|SkipPlayerReloadOnHevc|AlwaysReloadPlayerOnAd|PlayerBufferingFix\b|PlayerBufferingDoPlayerReload|PlayerBufferingPrerollCheck|IsAdStrippingEnabled|AllSegmentsAreAdSegments|allSegmentsAreAdSegments|csaiRequestCounts|realXHROpen|reloadTwitchPlayer|FallbackPlayerType|fallbackM3u8|CsaiOnlyThisBreak|EscapeHatchFired|'post-ad'/);
-    assert.equal(body.split('XMLHttpRequest.prototype.open').length, 1, 'the engine no longer hooks XHR');
-    // 38.1.1: fixes, each at its place.
-    assert.ok(body.includes('try { _isNested = window.self !== window.top; } catch (_e) { _isNested = true; }'));
-    assert.ok(body.includes('const ourTwitchAdSolutionsVersion = 9999;'));
-    assert.ok(body.includes("if (typeof window.twitchAdSolutionsVersion !== 'undefined') {// MATTEO12SA 38.1.1: any vaft, see above"));
-    assert.ok(body.includes('const nullBodyStatus = [101, 204, 205, 304].includes(responseData.status);'));
-    assert.ok(body.includes('new Response(nullBodyStatus ? null : responseData.body, {'));
-    assert.ok(body.includes('try { newBody = JSON.parse(init.body); } catch {}'));
-    assert.equal(body.split('playerBufferState.hasHadData = false;').length - 1, 1);
-    assert.ok(body.includes('for (const scope of playerRootDiv ? [playerRootDiv, document] : [document]) {'));
-    assert.ok(body.includes('const responseBody = await response.text();\n            clearTimeout(timeoutId);'));
-    assert.ok(body.includes('getWasmWorkerJs.cache = { url: twitchBlobUrl, text: text };'));
-    assert.ok(body.includes('try { autoQuality = player.isAutoQualityMode?.() === true || player.core?.state?.autoQualityMode === true; } catch {}\n' +
-        '                if (!autoQuality && player?.core?.state?.quality?.group) {'));
-    assert.doesNotMatch(body, /setAutoQualityMode/);
-    assert.ok(body.includes("localStorage.removeItem = maskAsNative(function(key) {\n                if (cachedValues.has(key)) {\n                    cachedValues.set(key, null);"));
+    // Test overhaul (Dec 2026): no other line of this test reads the code's text. The fingerprint above already changes
+    // with any edit, and each documented change is checked at work, here and in the browser tests (live-engine,
+    // live-faults, page-player); mutants.cjs shows that each of those checks fails when its fix is undone.
 });
 
 test('engine logger: tag on every line, detailed journal hidden until it is switched on', () => {
@@ -261,12 +231,6 @@ test('background quality: Twitch sees a visible page, the engine sees the real s
     assert.equal(off.document.visibilityState, 'hidden');
     assert.equal(off.isPageHidden(), true);
     assert.equal(off.logs.length, 1);
-    // No event is swallowed: the old capture-phase blocker must not come back.
-    assert.doesNotMatch(legacySource, /stopImmediatePropagation/);
-    // Every visibility read of the engine goes through isPageHidden().
-    const engineCode = legacySource.replace(block, '').replace(/\/\/.*$/gm, '');
-    assert.doesNotMatch(engineCode, /document\.hidden/);
-    assert.equal(legacySource.split('keepPageVisibleForTwitch();// MATTEO12SA').length, 2);
 });
 
 // 38.0.6: recovery segments from an earlier break must never be replayed.
@@ -303,24 +267,6 @@ test('recovery segments: fresh ones are replayed, old ones and an earlier break 
     assert.equal(stale.RecoverySegments.length, 0);
     assert.ok(logs.some(t => /Recovery segments are 31s old/.test(t)));
 
-    // Break end empties the cache, so the next break starts without the previous break's segments.
-    const breakEnd = legacySource.match(/streamInfo\.IsShowingAd = false;\n[\s\S]*?\/\/ No segments were stripped/)?.[0] || '';
-    assert.match(breakEnd, /streamInfo\.RecoverySegments = \[\];/);
-    assert.match(breakEnd, /streamInfo\.RecoveryStartSeq = undefined;/);
-    assert.match(breakEnd, /streamInfo\.RecoverySegmentsAt = 0;/);
-});
-
-// 38.0.6: background tabs must not trigger the wedge recovery or the drift catch-up.
-test('hidden tab: no wedge recovery, no false position jump', () => {
-    const wedge = legacySource.match(/\/\/ Post-break video-wedge recovery[\s\S]*?\/\/ Loading-circle health check/)?.[0] || '';
-    assert.match(wedge, /const wedgeTabHidden = isPageHidden\(\) && !document\.pictureInPictureElement;\n\s*if \(wedgeTabHidden\) \{\n\s*playerBufferState\.wedgeLastTime = -1;\n\s*playerBufferState\.wedgeLastFrames = -1;\n\s*playerBufferState\.wedgeEvidence = 0;\n\s*playerBufferState\.wedgeHealthy = 0;\n\s*\}/);
-    assert.match(wedge, /content\?\.type === 'live' && !wedgeTabHidden\) \{/);
-    // The skip comes before any evaluation, so the watch window is not used up while hidden.
-    assert.ok(wedge.indexOf('isPageHidden()') < wedge.indexOf('wedgeEvalsRemaining--'));
-    assert.doesNotMatch(wedge, /else try/);
-    assert.match(legacySource, /const positionGain = position - playerBufferState\.position - \(playerBufferState\.positionSampledAt \? \(Date\.now\(\) - playerBufferState\.positionSampledAt\) \/ 1000 : 0\);/);
-    assert.match(legacySource, /playerBufferState\.position > 0 && positionGain > 5 &&/);
-    assert.match(legacySource, /playerBufferState\.positionSampledAt = Date\.now\(\);\/\/ MATTEO12SA\n\s*playerBufferState\.position = position;/);
 });
 
 // 38.0.6: a player left dead after a reload by the script is replaced, in any interface language.
@@ -405,39 +351,6 @@ test('dead player: error screen or empty video after our reload gets an error-re
     assert.equal(stuck.reloads().length, 3);
 });
 
-// 38.0.6: smaller fixes found by comparing with xBandaku, rrro0orrr and Helli24.
-test('reload handling: error-recovery replaces a paused player, post-reload backup probe, crash and monitor limits', () => {
-    // A player stopped by an error looks paused: only 'error-recovery' goes past that check.
-    assert.ok(legacySource.includes("if (wasPaused && !(isReload && reloadKind === 'error-recovery')) {"));
-    // Recovery reloads (38.1.0: 'untracked-ads' too) skip the "player is healthy" check and get a new instance and token.
-    assert.ok(legacySource.includes("const isRecoveryReload = reloadKind === 'worker-recovery' || reloadKind === 'error-recovery' || reloadKind === 'untracked-ads';"));
-    assert.ok(legacySource.includes('if (isReload && !isRecoveryReload) {'));
-    assert.match(legacySource, /const hardReload = \(reloadKind === 'early' \|\| isRecoveryReload\) && !iosSoftReload;/);
-    assert.match(legacySource, /const refreshToken = reloadKind === 'early' \|\| isRecoveryReload;/);
-    assert.match(legacySource, /playerBufferState\.lastReloadAt = Date\.now\(\);\n\s*playerBufferState\.lastReloadPath = location\.pathname;/);
-    assert.equal(legacySource.split('checkDeadPlayer(playerAndState.player,').length, 2);
-
-    // Right after a reload, the single probe starts at the head of the order, never at a fixed index.
-    assert.doesNotMatch(legacySource, /PlayerReloadMinimalRequestsPlayerIndex\s*=|startIndex = PlayerReloadMinimalRequestsPlayerIndex/);
-    assert.match(legacySource, /const startIndex = 0;/);
-    assert.match(legacySource, /if \(isDoingMinimalRequests && streamInfo\.ActiveBackupPlayerType\) \{/);
-    // A backup committed with ads is never pinned and does not reset the fast-autoplay state. live-engine.cjs shows
-    // the ad segments are blanked when every backup has ads (38.0.5 fails it), but not what the next break tries
-    // first, hence these lines.
-    assert.match(legacySource, /const committedHasAds = hasAdTags\(backupM3u8\);/);
-    assert.match(legacySource, /if \(!committedHasAds && \(\(PinBackupPlayerType && backupPlayerType !== 'autoplay'\) \|\| sourceQualityTypes\.includes\(backupPlayerType\)\)\) \{/);
-    assert.match(legacySource, /else if \(FastAutoplayFirstTry && backupPlayerType !== 'autoplay' && !committedHasAds\) \{/);
-
-    // Worker crashes: at most two reloads per 5 minutes across workers.
-    assert.match(legacySource, /if \(workerCrashReloads\.length >= 2\) \{/);
-    assert.match(legacySource, /workerCrashReloads\.push\(crashNow\);/);
-    // The buffer monitor arms a fallback tick before doing anything that could throw.
-    assert.match(legacySource, /function monitorPlayerBuffering\(\) \{\n(\s*\/\/.*\n)+\s*clearTimeout\(monitorPlayerBuffering\.timer\);\n\s*monitorPlayerBuffering\.timer = setTimeout\(monitorPlayerBuffering, PlayerBufferingDelay \* 3\);/);
-    // Master playlist: no fetch of undefined, no split of a missing RESOLUTION.
-    assert.match(legacySource, /cachedVariantUrl && \(await realFetch\(cachedVariantUrl\)\)\.status !== 200/);
-    assert.match(legacySource, /\(lineFamily === 'hevc' \|\| lineFamily === 'av1'\) && typeof resSettings\['RESOLUTION'\] === 'string'/);
-});
-
 // 38.0.6: values pasted into the worker code are escaped, so a quote or a line break cannot break it.
 test('worker code: page values are written as JSON strings', () => {
     const lines = legacySource.match(/\n\s*ForceAccessTokenPlayerType = \$\{[\s\S]*?ClientSession = \$\{[^\n]*\n/)?.[0];
@@ -500,9 +413,6 @@ test('client-side ad slots: twitch-maf-ad lines are removed, everything else is 
     const repaired = make(true).run(broken, { ChannelName: 'x', RemovedClientAdSlots: new Set() });
     assert.doesNotMatch(repaired, /maf-ad-odd/);
     assert.match(repaired, /CLASS="twitch-stream-source"/);
-    // The marker is no longer an ad-break signifier (it never matched, ID comes first), and the logger knows it.
-    assert.doesNotMatch(legacySource, /scope\.AdSignifiers = \[[^\]]*(twitch-maf-ad|EXT-X-DATERANGE)/);
-    assert.match(legacySource, /scope\.KnownNonAdSignifiers = \[[^\]]*'twitch-maf-ad', 'twitch-trigger'\]/);
     // Opt-out, or a playlist without the marker: returned as is.
     const off = make(false);
     assert.equal(off.run(playlist('\n'), { ChannelName: 'x', RemovedClientAdSlots: new Set() }), playlist('\n'));
@@ -511,7 +421,6 @@ test('client-side ad slots: twitch-maf-ad lines are removed, everything else is 
     // An untracked playlist (no stream info) is returned as is. Its wiring into the real worker is checked in
     // live-engine.cjs; only the opt-out switch is read here.
     assert.equal(make(true).run(playlist('\n'), undefined), playlist('\n'));
-    assert.ok(legacySource.includes("localStorage.getItem('matteo12sa_blockShrinkAds') === 'false'"));
 });
 
 // 38.0.7: a mute or a pause the user made is theirs; Twitch's own changes and the script's pre-mute are not.
@@ -580,31 +489,7 @@ test('user input: a mute set by the user survives the next reload, a Twitch mute
     handlers.pointerdown({ target: inPlayer }); adVideo.muted = true; handlers.volumechange({ target: adVideo });
     adVideo.muted = false; handlers.volumechange({ target: adVideo });
     assert.equal(playerBufferState.userMuteIntent, true, 'an ad video is not the player');
-    // Same video at hard-reload time and for the recycled-video restore, which stamps only that video.
-    assert.match(legacySource, /const v = getOwnPlayerVideo\(\);\/\/ MATTEO12SA/);
-    assert.ok(legacySource.includes('if (vid !== getOwnPlayerVideo()) vid.muted = false;\n' +
-        '                    else if (!playerBufferState.userMuteIntent) setMutedByScript(vid, false);'));
-    assert.match(legacySource, /if \(target !== getOwnPlayerVideo\(\)\) return;/);
 
-    // The hard reload only "recovers" a mute that is not the user's, and the 3 s restore respects it too.
-    assert.match(legacySource, /const shouldRecover = playerBufferState\.vaftEverUnmuted && RecoverFromSilentMute && !playerBufferState\.userMuteIntent;/);
-    assert.match(legacySource, /setMutedByScript\(v, true\);\/\/ MATTEO12SA/);
-    // An audible player at reload time clears a mute flag the script did not see being lifted.
-    assert.match(legacySource, /if \(wasInitiallyUnmuted\) playerBufferState\.userMuteIntent = false;\n\s*const shouldRecover/);
-    // Every unmute done by the script around a reload is stamped and skipped for a mute the user made meanwhile.
-    assert.match(legacySource, /if \(cur && !playerBufferState\.userMuteIntent\) \{/);
-    assert.match(legacySource, /if \(playerBufferState\.userMuteIntent\) \{\/\/ MATTEO12SA: the user muted it/);
-    // Every mute/unmute of the script around a reload, and the recycled-video restore, go through the stamping helper.
-    assert.equal(legacySource.split('setMutedByScript(').length - 1, 8);
-    assert.match(legacySource, /function setMutedByScript\(video, muted\) \{\n\s*playerBufferState\.lastOwnVolumeChangeAt = Date\.now\(\);\n\s*video\.muted = muted;/);
-    assert.doesNotMatch(legacySource, /(cur|playerVideo)\.muted = false;/);
-    assert.match(legacySource, /playerVideo\.muted && !userIntendedMute && !playerBufferState\.userMuteIntent\)/);
-    // A pause right after the user's input is marked, and play clears it.
-    assert.match(legacySource, /playerBufferState\.userPausedByInput = notOurPause && Date\.now\(\) - playerBufferState\.lastUserInputAt <= UserInputWindowMs;/);
-    // Cleared on reload and on channel change too: a replaced <video> may never fire 'play'.
-    assert.equal(legacySource.split('playerBufferState.userPausedByInput = false;// MATTEO12SA').length - 1, 3);
-    assert.match(legacySource, /playerBufferState\.userPausedByInput = false;\/\/ MATTEO12SA/);
-    assert.equal(legacySource.split('trackUserInput();// MATTEO12SA').length, 2);
 });
 
 // 38.0.9: missed-ad alarm, playlist side. Its wiring into the real worker is checked in live-engine.cjs.
@@ -635,8 +520,6 @@ test('missed-ad alarm: segments that are not live, with no known ad marker, are 
     // At most once a minute per stream.
     clock.now += 30000; report(unmarked, info); assert.equal(posted.length, 1);
     clock.now += 31000; report(unmarked, info); assert.equal(posted.length, 2);
-    // The page side: the engine forwards the clue as a window event for the alarm (checked at work in live-engine.cjs).
-    assert.ok(legacySource.includes("window.dispatchEvent(new CustomEvent('matteo12sa-missed-ad', { detail: String(e.data.clue) }));"));
 });
 
 // 38.1.0: a backup numbered below the live stream looks already played to the player (10 to 30 s frozen at ad start).
@@ -701,35 +584,15 @@ test('backup sequence alignment: renumbered by the live sequence, dates only as 
     const withParts = playlist({ seq: 2, from: 1, count: 2 }).replace('#EXTINF:2.000,live\nhttps://cdn.example/s2.ts', '#EXT-X-PART:DURATION=1.000,URI="https://cdn.example/s2.part1.ts"\n#EXTINF:2.000,live\nhttps://cdn.example/s2.ts');
     assert.doesNotMatch(shift(withParts, -3), /s2\.part1/);
 
-    // Wiring: measured once per backup session, player reload and break, applied to every poll, reset at break end,
-    // switchable off.
-    assert.ok(legacySource.includes("const sessionKey = backupPlayerType + '@' + (streamInfo.BackupSessionStartedAt[backupPlayerType] || 0) + '@' + (streamInfo.LastPlayerReload || 0);"));
-    assert.ok(legacySource.includes('backupM3u8 = shiftMediaSequence(backupM3u8, streamInfo.BackupSequenceOffset);'));
     const breakEnd = legacySource.match(/streamInfo\.IsShowingAd = false;\n[\s\S]*?\/\/ No segments were stripped/)?.[0] || '';
     assert.match(breakEnd, /streamInfo\.BackupSequenceKey = null;/);
-    assert.ok(legacySource.includes("if (localStorage.getItem('matteo12sa_alignBackupSequence') === 'false') {"));
 });
 
 // 38.1.0: kept backup sessions and no useless reload while every backup carries ads. At work in live-engine.cjs.
 test('backup sessions: an ad-laden session is kept for 60 s of ads, no reload while every type carries ads', () => {
-    // The kept session leaves the probe loop of its type before the cache is emptied (no new token on this poll).
-    assert.match(legacySource, /if \(KeepBackupSessions && Date\.now\(\) - streamInfo\.BackupSessionAdSince\[playerType\] < BackupSessionMaxAdAgeMs\) \{\n\s*break;\n\s*\}\n\s*\}\n\s*\}\n\s*\} else \{/);
-    // A new token is a new session: its ad clock starts again; so does every session's at break end.
-    assert.match(legacySource, /streamInfo\.BackupSessionStartedAt\[playerType\] = Date\.now\(\);[^\n]*\n\s*delete streamInfo\.BackupSessionAdSince\[playerType\];/);
-    // The last resort prefers the active type (type and playlist kept together); right after a reload, an unchecked
-    // ad-laden playlist of another type never replaces an active backup, the active type itself is kept with one probe.
-    assert.ok(legacySource.includes('const resort = !backupM3u8 && (activeResort || lastResort);'));
-    assert.ok(legacySource.includes('if ((isFullyCachedPlayerType || isDoingMinimalRequests) && (!streamInfo.ActiveBackupPlayerType || !backupHasAds || playerType === streamInfo.ActiveBackupPlayerType)) {'));
-    // The flag is written behind the stale-commit guard only.
-    assert.match(legacySource, /if \(backupM3u8 && streamInfo\.IsShowingAd\) \{\n(\s*\/\/.*\n)+\s*if \(resort\) \{\n\s*streamInfo\.AllBackupsAdLaden = true;/);
-    // No early reload and no loading-circle reload while every type carries ads.
-    assert.ok(legacySource.includes('if (earlyReloadDue && !streamInfo.AllBackupsAdLaden) {'));
-    assert.ok(legacySource.includes('playerBufferState.allBackupsAdLaden = e.data.allBackupsAdLaden === true;'));
-    assert.ok(legacySource.includes('playerBufferState.hasHadData && !playerBufferState.allBackupsAdLaden) {'));
     const breakEnd = legacySource.match(/streamInfo\.IsShowingAd = false;\n[\s\S]*?\/\/ No segments were stripped/)?.[0] || '';
     assert.match(breakEnd, /streamInfo\.AllBackupsAdLaden = false;/);
     assert.match(breakEnd, /streamInfo\.BackupSessionAdSince = Object\.create\(null\);/);
-    assert.ok(legacySource.includes("if (localStorage.getItem('matteo12sa_keepBackupSessions') === 'false') {"));
 });
 
 // 38.1.0: a live playlist the engine does not track passes unfiltered; with ads, the player is reloaded (bounded).
@@ -771,15 +634,4 @@ test('untracked playlists: ads get a reload, at most one per 30 s and two per 10
     assert.equal(allow(t + 100000), false);
     assert.equal(logs.length, 3, 'the warning is not repeated');
     assert.equal(allow(t + 692000), true, 'ten minutes later, a reload again');
-
-    // Wiring: asked by processM3U8 for a playlist without stream info, checked by the page before the reload;
-    // mini-player masters remembered by the fetch hook.
-    assert.ok(legacySource.includes("postMessage({ key: 'ReloadPlayer', kind: 'untracked-ads' });"));
-    assert.ok(legacySource.includes("if (e.data.kind !== 'untracked-ads' || allowUntrackedReload(Date.now())) {"));
-    assert.ok(legacySource.includes("if (line.startsWith('https://')) PictureByPicturePlaylists.add(line.trimEnd());"));
-    assert.ok(legacySource.includes("if (localStorage.getItem('matteo12sa_untrackedReload') === 'false') {"));
-    // The three new functions travel into the worker with the others.
-    for (const name of ['getBackupSequenceOffset', 'shiftMediaSequence', 'planUntrackedAdReload']) {
-        assert.ok(legacySource.includes('${' + name + '.toString()}'), name + ' is serialized into the worker');
-    }
 });

@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # By hand, from the Actions tab: the same checks, plus the tests of the tests (job "mutants").
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,8 +25,9 @@ jobs:
       - run: npm run check
       - run: npm test
 
-  # The userscript in a real browser: native XHR for the VOD module, and the live engine against a fake Twitch.
-  # Nothing is fetched from Twitch: every request is answered by the tests.
+  # The userscript in a real browser: native XHR for the VOD module, the live engine against a fake Twitch (also when
+  # Twitch misbehaves), and the page side against a fake Twitch player. Nothing is fetched from Twitch: every request
+  # is answered by the tests.
   browser:
     runs-on: ubuntu-latest
     defaults:
@@ -38,3 +41,21 @@ jobs:
       - run: npm install --no-save --package-lock=false playwright@1.65.0
       - run: npx playwright install --with-deps chromium
       - run: npm run test:browser
+
+  # Tests of the tests, by hand only (about an hour): each mutant is a copy of the script with one bug put in on
+  # purpose, and every one must make a check fail. A mutant nobody notices is a hole in the battery.
+  mutants:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        working-directory: .github/checks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - run: npm install --no-save --package-lock=false playwright@1.65.0
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:mutants

@@ -1,0 +1,194 @@
+'use strict';
+
+// The live engine when Twitch misbehaves, end to end in a real browser against the fake Twitch (fake-twitch.cjs): a
+// token refused, empty or slow, a backup stream missing, polls that overlap a slow backup search, a break that ends
+// while a search is still running, a preroll whose playlist opens with ads, fMP4 and HEVC channels, a broken answer.
+// What must hold every time: the player gets an answer quickly, no ad segment reaches it, and nothing throws.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { source: script, loadChromium, testBrowsers } = require('./helpers.cjs');
+const { USHER, openFakeTwitch, segments, allLive, sequenceOf, servedBackupFor } = require('./fake-twitch.cjs');
+const chromium = loadChromium();
+
+// Every ad segment of a playlist the player received gets the engine's blank video, every live one the server's.
+async function noAdReachesThePlayer(fake, text, what) {
+    const got = await fake.download(segments(text));
+    const leaked = got.filter(s => s.url.includes('/ad-') && !(s.type === 'video/mp4' && s.size > 0));
+    assert.deepEqual(leaked, [], what + ': ad segments the player would play:\n' + text);
+    assert.ok(got.filter(s => s.url.includes('/live-')).every(s => s.size === 0), what + ': live segments come from the server');
+}
+// A poll timed from the test: the player must get its playlist within ms.
+async function timedPoll(fake, ms) {
+    const started = Date.now();
+    const answer = await fake.poll(ms + 5000);
+    const took = Date.now() - started;
+    assert.equal(answer.key, 'fixture-playlist', 'the player got no playlist (' + took + ' ms): ' + answer.text);
+    assert.ok(took <= ms, 'the player waited ' + took + ' ms for its playlist (at most ' + ms + ')');
+    return answer;
+}
+
+for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
+    test(`${name}: live engine when Twitch misbehaves`, { timeout: 300000 }, async t => {
+        const browser = await chromium.launch({ executablePath, headless: true });
+        t.after(() => browser.close());
+        const open = async (options) => {
+            const fake = await openFakeTwitch(browser, script, options);
+            assert.equal((await fake.poll()).key, 'fixture-playlist');
+            return fake;
+        };
+
+        await t.test('backup tokens refused, answered empty (204), or backup streams missing: the ads are blanked at once', async () => {
+            for (const [what, apply] of [
+                ['tokens refused (500)', s => { s.fail.gql['*'] = 500; }],
+                ['tokens answered empty (204)', s => { s.fail.gql['*'] = 204; }],
+                ['backup master missing (403)', s => { s.fail.backupUsher = 403; }],
+                ['backup playlist missing (404)', s => { s.fail.backupMedia = 404; }]
+            ]) {
+                const fake = await open();
+                try {
+                    apply(fake.twitch.state);
+                    fake.twitch.state.mainAds = true;
+                    const during = await timedPoll(fake, 6000);
+                    await noAdReachesThePlayer(fake, during.text, what);
+                    await noAdReachesThePlayer(fake, (await timedPoll(fake, 6000)).text, what + ', next poll');
+                    assert.deepEqual(fake.pageErrors, [], what);
+                    // The blanked segments went through the player's buffer: the end of the break asks for a full reload.
+                    fake.twitch.state.mainAds = false;
+                    fake.twitch.state.fail = { gql: {}, backupUsher: 0, backupMedia: 0 };
+                    const from = await fake.pollUntilBreakEnds();
+                    assert.notEqual(from, null, what + ': a reload is asked at the end of the break');
+                    assert.ok((await fake.messages(from)).some(m => m.key === 'ReloadPlayer' && m.kind === 'early'), what + ': a full reload (new player, new token)');
+                } finally { await fake.close(); }
+            }
+        });
+
+        await t.test('an error inside the engine answers the player with an error at once, instead of leaving it waiting', async () => {
+            const fake = await open();
+            try {
+                // The engine's playlist processing breaks (a Twitch format it cannot read, say).
+                await fake.inWorker(() => { self.processM3U8 = async () => { throw new Error('fixture: processing failed'); }; });
+                const started = Date.now();
+                const answer = await fake.poll(10000);
+                assert.equal(answer.key, 'fixture-error', 'the player is told: ' + JSON.stringify(answer));
+                assert.ok(Date.now() - started < 3000, 'answered in ' + (Date.now() - started) + ' ms');
+            } finally { await fake.close(); }
+        });
+
+        await t.test('a token that takes 7 s for the first backup type: given up after 5 s, the next type carries the break', async () => {
+            const fake = await open();
+            try {
+                fake.twitch.state.fail.gql.site = 'slow';
+                fake.twitch.state.mainAds = true;
+                const during = await timedPoll(fake, 9000);
+                assert.ok(allLive(during.text), 'a clean backup reaches the player:\n' + during.text);
+                assert.ok(fake.twitch.state.gql.includes('popout'), 'the next backup type was asked: ' + fake.twitch.state.gql.join());
+            } finally { await fake.close(); }
+        });
+
+        await t.test('polls that overlap a slow backup search all get a playlist without ads', async () => {
+            const fake = await open();
+            try {
+                fake.twitch.state.backupDelayMs = 1500;
+                fake.twitch.state.mainAds = true;
+                const { results } = await fake.pollMany(3);
+                assert.equal(results.length, 3);
+                for (const [i, text] of results.entries()) {
+                    assert.ok(!text.startsWith('error'), 'poll ' + i + ': ' + text);
+                    await noAdReachesThePlayer(fake, text, 'overlapping poll ' + i);
+                }
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        // Found by this test (Dec 2026): the search that outlived its break strips its old playlist on the live stream's
+        // state, so the stripping flag stays on after the break and a second, needless reload is asked.
+        await t.test('a break that ends while a backup search is still running does not come back', { todo: 'bug found by this test: a second reload, and the stripping flag left on after the break' }, async () => {
+            const fake = await open();
+            try {
+                fake.twitch.state.mainAds = true;
+                await timedPoll(fake, 6000);
+                // A slow search is in flight when the break ends.
+                fake.twitch.state.backupDelayMs = 2500;
+                await fake.page.evaluate(() => window.__fixture.worker.postMessage({ key: 'fixture-poll' }));
+                await fake.pause(200);
+                fake.twitch.state.mainAds = false;
+                assert.notEqual(await fake.pollUntilBreakEnds(), null, 'the break end is seen');
+                fake.twitch.state.backupDelayMs = 0;
+                // The late search has landed meanwhile.
+                await fake.pause(3500);
+                for (let i = 0; i < 3; i++) await timedPoll(fake, 4000);
+                const sent = await fake.messages();
+                const endAt = sent.findIndex(m => m.key === 'ReloadPlayer');
+                const after = sent.slice(endAt + 1);
+                assert.deepEqual(after.filter(m => m.key === 'ReloadPlayer'), [], 'one end-of-break reload only');
+                assert.deepEqual(after.filter(m => m.key === 'UpdateAdBlockBanner' && (m.hasAds || m.isStrippingAdSegments)), [], 'no ad or stripping state after the break');
+                // Whatever the late search gave the player, no ad segment of it is played.
+                const late = await fake.page.evaluate(() => window.__fixture.messages.filter(m => m && m.key === 'fixture-playlist' && m.text.includes('/ad-')).map(m => m.text));
+                for (const text of late) await noAdReachesThePlayer(fake, text, 'late search');
+            } finally { await fake.close(); }
+        });
+
+        await t.test('a preroll whose playlist opens with ads (LIVE-SEQUENCE numbers a later segment): the backup still gets the live numbering', async () => {
+            const fake = await open();
+            try {
+                fake.twitch.state.adsFirst = true;
+                fake.twitch.state.backupBehind = 10;
+                fake.twitch.state.mainAds = true;
+                for (let i = 0; i < 2; i++) {
+                    const during = await timedPoll(fake, 6000);
+                    assert.ok(allLive(during.text), during.text);
+                    const served = servedBackupFor(fake.twitch, during.text);
+                    assert.ok(served, 'the backup the player got was served by the fake');
+                    assert.equal(sequenceOf(during.text), sequenceOf(served) + 10, 'poll ' + i + ':\n' + during.text);
+                }
+            } finally { await fake.close(); }
+        });
+
+        await t.test('fMP4 channel: ad segments are blanked, the init segment and the live ones are kept', async () => {
+            // An fMP4 channel from the start, opened on an ad that every backup carries too: no live segment was seen
+            // before, so there is nothing to replay and the ad segments themselves are blanked.
+            const fake = await openFakeTwitch(browser, script);
+            try {
+                Object.assign(fake.twitch.state, { fmp4: true, backupAds: true, mainAds: true });
+                let withAds = null;
+                for (let i = 0; i < 6 && !withAds; i++) {
+                    const during = await timedPoll(fake, 6000);
+                    if (segments(during.text).some(s => s.includes('/ad-'))) withAds = during;
+                }
+                assert.ok(withAds, 'the playlist lists the ad segments once no backup is clean');
+                assert.match(withAds.text, /#EXT-X-MAP:URI="[^"]+init-0\.mp4"/);
+                await noAdReachesThePlayer(fake, withAds.text, 'fMP4');
+            } finally { await fake.close(); }
+        });
+
+        await t.test('HEVC channel: at the ad the player is moved to an AVC ladder, which it can decode', async () => {
+            const fake = await openFakeTwitch(browser, script);
+            try {
+                fake.twitch.state.enhanced = true;
+                await fake.useVariant('-1440p60.');
+                assert.equal((await fake.poll()).key, 'fixture-playlist');
+                const from = await fake.messageCount();
+                fake.twitch.state.mainAds = true;
+                await timedPoll(fake, 6000);
+                await timedPoll(fake, 6000);
+                assert.ok((await fake.messages(from)).some(m => m.key === 'ReloadPlayer'), 'a reload is asked at the ad');
+                const ladder = await fake.fetchText(USHER);
+                assert.equal(ladder.key, 'fixture-fetched');
+                assert.doesNotMatch(ladder.text, /hev1|hvc1/, 'no HEVC variant left for the reloaded player:\n' + ladder.text);
+                assert.match(ladder.text, /avc1/);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('a broken answer (empty playlist) goes to the player as it is, and the next poll works', async () => {
+            const fake = await open();
+            try {
+                fake.twitch.state.nextMainBody = '';
+                const broken = await timedPoll(fake, 4000);
+                assert.equal(broken.text, '');
+                fake.twitch.state.mainAds = true;
+                await noAdReachesThePlayer(fake, (await timedPoll(fake, 6000)).text, 'after a broken answer');
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+    });
+}

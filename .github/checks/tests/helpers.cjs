@@ -2,7 +2,13 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'vaft.user.js'), 'utf8').replace(/\r\n/g, '\n');
+// VAFT_TEST_SCRIPT runs every check on another copy of the script: an older release, or a copy broken on purpose by
+// mutants.cjs to prove the checks notice it.
+const scriptPath = process.env.VAFT_TEST_SCRIPT || path.join(__dirname, '..', '..', '..', 'vaft.user.js');
+const source = fs.readFileSync(scriptPath, 'utf8').replace(/\r\n/g, '\n');
+// A broken copy differs from the published file by design: the checks that only guard the exact text (fingerprint,
+// version, documented changes) are skipped then, so what is measured is whether a behaviour check notices the bug.
+const isMutant = process.env.VAFT_TEST_MUTANT === '1';
 const marker = '// VOD pre-roll:';
 const markerOffset = source.indexOf(marker);
 if (markerOffset === -1) throw new Error('VOD integration marker is missing');
@@ -44,7 +50,8 @@ function testBrowsers({ firstOnly = false } = {}) {
         ['Chrome', 'C:/Program Files/Google/Chrome/Application/chrome.exe']
     ].filter(([, executable]) => fs.existsSync(executable));
     if (!installed.length) return [['Chromium', undefined]];
-    return firstOnly ? installed.slice(0, 1) : installed;
+    // A broken copy only needs to be seen failing once: one browser is enough.
+    return firstOnly || isMutant ? installed.slice(0, 1) : installed;
 }
 
-module.exports = { source, legacySource, vodSource, clientAdsSource, alarmSource, addonSource, makeAdUrl, loadChromium, testBrowsers };
+module.exports = { source, legacySource, vodSource, clientAdsSource, alarmSource, addonSource, makeAdUrl, loadChromium, testBrowsers, isMutant };

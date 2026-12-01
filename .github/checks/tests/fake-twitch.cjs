@@ -23,10 +23,14 @@ function fakeTwitch() {
     //   backupUsher / backupMedia = status for the backups' master / media playlists.
     // backupDelayMs: the backups' media playlists answer this late (a slow CDN, for races between polls).
     // nextMainBody: the next live media playlist is answered with this body instead (a broken answer, once).
+    // masterFormat: how the master carries Twitch's session fields. 'twitch-info' (one #EXT-X-TWITCH-INFO line, what an
+    //   anonymous web session still got on 2 Dec 2026) or 'session-data' (one #EXT-X-SESSION-DATA line per field, which
+    //   ryanbr captured on 1 Dec 2026: Twitch serves both).
+    // gql / gqlAuth: player type and Authorization header of each access-token request, in order.
     const state = {
         mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, backupSkewMs: 0, mainAdsFrom: 0,
         adsFirst: false, fmp4: false, enhanced: false, fail: { gql: {}, backupUsher: 0, backupMedia: 0 }, backupDelayMs: 0, nextMainBody: null,
-        seq: 1000, gql: [], served: {}, unknown: []
+        masterFormat: 'twitch-info', seq: 1000, gql: [], gqlAuth: [], served: {}, unknown: []
     };
     // Moment n of the stream starts at date(n): 2 s segments.
     const date = n => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + n * 2000).toISOString();
@@ -34,8 +38,11 @@ function fakeTwitch() {
         '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="' + name + '",NAME="' + name + '",AUTOSELECT=YES,DEFAULT=YES',
         '#EXT-X-STREAM-INF:BANDWIDTH=' + bandwidth + ',RESOLUTION=' + resolution + ',CODECS="' + codecs + '",VIDEO="' + name + '",FRAME-RATE=60.000',
         WEAVER + kind + '-' + name + '.m3u8'];
+    const sessionFields = [['NODE', 'video-edge-fixture'], ['SERVER-TIME', '1795990000.000'], ['USER-IP', '0.0.0.0'], ['CLUSTER', 'fixture']];
     const master = kind => ['#EXTM3U',
-        '#EXT-X-TWITCH-INFO:NODE="fixture",SERVER-TIME="1795990000.000",USER-IP="0.0.0.0"',
+        ...(state.masterFormat === 'session-data'
+            ? sessionFields.map(([id, value]) => '#EXT-X-SESSION-DATA:DATA-ID="' + id + '",VALUE="' + value + '"')
+            : ['#EXT-X-TWITCH-INFO:' + sessionFields.map(([id, value]) => id + '="' + value + '"').join(',')]),
         ...(state.enhanced ? variant(kind, '1440p60', '2560x1440', 'hev1.1.6.L150.B0,mp4a.40.2', 9000000) : []),
         ...variant(kind, 'chunked', '1920x1080', 'avc1.64002A,mp4a.40.2', 6000000),
         ...variant(kind, '720p60', '1280x720', 'avc1.4D401F,mp4a.40.2', 3000000), ''].join('\n');
@@ -44,10 +51,15 @@ function fakeTwitch() {
         const adSegment = k => ads && (adsFirst ? k < 2 : k >= adsFrom) || (state.unmarked && !ads && k >= 2);
         const firstLive = [...Array(count).keys()].find(k => !adSegment(k)) ?? 0;
         const ext = state.fmp4 ? '.mp4' : '.ts';
+        // The lines a real live playlist carries (measured 2 Dec 2026 with outils-test-twitch\sondes\probe-master-format.cjs),
+        // with fictional values: Twitch's trigger marker is in every playlist and must never be read as an ad.
         const lines = ['#EXTM3U', '#EXT-X-VERSION:' + (state.fmp4 ? 6 : 3), '#EXT-X-TARGETDURATION:6',
             '#EXT-X-MEDIA-SEQUENCE:' + (state.seq - behind),
             '#EXT-X-TWITCH-LIVE-SEQUENCE:' + (state.seq + (adsFirst ? firstLive : 0)),
-            '#EXT-X-DATERANGE:ID="source-' + state.seq + '",CLASS="twitch-stream-source",START-DATE="' + date(state.seq) + '",END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="live"'];
+            '#EXT-X-TWITCH-ELAPSED-SECS:' + (state.seq * 2) + '.000',
+            '#EXT-X-DATERANGE:ID="playlist-creation-' + state.seq + '",CLASS="timestamp",START-DATE="' + date(state.seq) + '",END-ON-NEXT=YES,X-SERVER-TIME="1795990000.00"',
+            '#EXT-X-DATERANGE:ID="source-' + state.seq + '",CLASS="twitch-stream-source",START-DATE="' + date(state.seq) + '",END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="live"',
+            '#EXT-X-DATERANGE:ID="trigger-' + state.seq + '",CLASS="twitch-trigger",START-DATE="' + date(state.seq) + '",END-ON-NEXT=YES,X-TV-TWITCH-TRIGGER-URL="https://video-weaver.fixture.hls.ttvnw.net/trigger/fixture"'];
         if (state.fmp4) lines.push('#EXT-X-MAP:URI="' + EDGE + 'init-0.mp4"');
         if (ads) {
             lines.push('#EXT-X-DATERANGE:ID="stitched-ad-' + state.seq + '",CLASS="twitch-stitched-ad",START-DATE="' + date(state.seq) + '",DURATION=30.000,' +
@@ -64,6 +76,11 @@ function fakeTwitch() {
             lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(Date.parse(date(state.seq + k)) + skewMs).toISOString());
             lines.push(ad ? '#EXTINF:2.000,Amazon|fixture' : '#EXTINF:2.000,live');
             lines.push(EDGE + (ad ? 'ad-' : 'live-') + (state.seq + k) + ext);
+        }
+        // Low latency: the next two segments, announced ahead. The player fetches them before they are listed, so during
+        // a break they are ad segments too.
+        for (let k = count; k < count + 2; k++) {
+            lines.push('#EXT-X-TWITCH-PREFETCH:' + EDGE + (adSegment(count - 1) ? 'ad-' : 'live-') + (state.seq + k) + ext);
         }
         return lines.join('\n') + '\n';
     };
@@ -100,6 +117,7 @@ function fakeTwitch() {
             let playerType = '';
             try { playerType = JSON.parse(request.postData() || '{}')?.variables?.playerType || ''; } catch {}
             state.gql.push(playerType);
+            state.gqlAuth.push(request.headers()['authorization'] || '');
             const failure = state.fail.gql[playerType] ?? state.fail.gql['*'];
             if (failure === 'slow') await wait(7000);
             else if (failure === 204) return reply('', 'application/json', 204);
@@ -166,12 +184,18 @@ self.addEventListener('message', async (event) => {
         self.variant = data.variant;
         self.mediaUrl = null;
         postMessage({ key: 'fixture-used' });
+    } else if (data.key === 'fixture-throw') {
+        // Twitch's WASM player throwing inside its worker (field logs: "RuntimeError: index out of bounds"): the page
+        // gets an error event on the Worker, while this worker may well keep polling.
+        setTimeout(() => { throw new Error('RuntimeError: index out of bounds (fixture)'); }, 0);
     } else if (data.key === 'fixture-post') {
         self.postMessage(data.message);
     }
 });`;
 
 const segments = text => text.split('\n').filter(l => l.startsWith('https://'));
+// The segments announced ahead (#EXT-X-TWITCH-PREFETCH), which the player fetches too.
+const prefetches = text => text.split('\n').filter(l => l.startsWith('#EXT-X-TWITCH-PREFETCH:')).map(l => l.slice('#EXT-X-TWITCH-PREFETCH:'.length).trim());
 const allLive = text => segments(text).length > 0 && segments(text).every(s => s.includes('/live-'));
 const sequenceOf = (text, tag = 'MEDIA-SEQUENCE') => Number(text.match(new RegExp('#EXT-X-' + tag + ':(\\d+)'))?.[1]);
 // The backup body the fake served for a playlist the player received (same segments).
@@ -232,6 +256,8 @@ async function openFakeTwitch(browser, script, { storage = {}, before = [], page
         pollMany: count => ask({ key: 'fixture-poll-many', count }, ['fixture-polled']),
         useVariant: variant => ask({ key: 'fixture-use', variant }, ['fixture-used']),
         autoPoll: ms => page.evaluate(ms => window.__fixture.worker.postMessage({ key: 'fixture-autopoll', ms }), ms),
+        // Twitch's WASM player throwing inside its worker: the page gets an error event, the worker keeps running.
+        throwInWorker: () => page.evaluate(() => window.__fixture.worker.postMessage({ key: 'fixture-throw' })),
         // As if the engine had sent this message to the page.
         postAsEngine: message => page.evaluate(message => window.__fixture.worker.postMessage({ key: 'fixture-post', message }), message),
         // A request of the player worker for any URL (38.1.0: playlists the engine never registered).
@@ -270,4 +296,4 @@ async function openFakeTwitch(browser, script, { storage = {}, before = [], page
     return fake;
 }
 
-module.exports = { CHANNEL, WEAVER, USHER, fakeWorkerCode, openFakeTwitch, segments, allLive, sequenceOf, servedBackupFor };
+module.exports = { CHANNEL, WEAVER, USHER, fakeWorkerCode, openFakeTwitch, segments, prefetches, allLive, sequenceOf, servedBackupFor };

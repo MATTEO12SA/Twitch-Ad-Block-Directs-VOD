@@ -23,7 +23,7 @@ const playerPage = (content = 'live') => `<!doctype html><title>Fake Twitch</tit
     const video = document.querySelector('video');
     const s = window.__player = { readyState: 4, networkState: 1, time: 100, ahead: 6, paused: false, stalled: false,
         auto: true, group: '720p60', content: ${JSON.stringify(content)}, setSrc: [], plays: 0, pauses: 0, seeks: [],
-        reloadMutes: false, videoReads: 0, frames: 0, framesFrozen: false };
+        reloadMutes: false, videoReads: 0, frames: 0, framesFrozen: false, ranges: null };
     Object.defineProperties(video, {
         readyState: { get: () => s.readyState },
         networkState: { get: () => s.networkState },
@@ -31,7 +31,9 @@ const playerPage = (content = 'live') => `<!doctype html><title>Fake Twitch</tit
         ended: { get: () => false },
         videoWidth: { get: () => s.readyState >= 2 ? 1280 : 0 },
         currentTime: { get: () => s.time, set: v => { s.seeks.push(v); s.time = v; } },
+        // ranges: [[start, end], ...] set by the test (a buffer with a hole), else one range up to the time played + ahead.
         buffered: { get: () => s.readyState === 0 ? { length: 0, start() { throw new RangeError('empty'); }, end() { throw new RangeError('empty'); } }
+            : s.ranges ? { length: s.ranges.length, start: i => s.ranges[i][0], end: i => s.ranges[i][1] }
             : { length: 1, start: () => 0, end: () => s.time + s.ahead } }
     });
     video.play = () => { s.plays++; if (s.paused) { s.paused = false; video.dispatchEvent(new Event('play')); } return Promise.resolve(); };
@@ -41,6 +43,11 @@ const playerPage = (content = 'live') => `<!doctype html><title>Fake Twitch</tit
     video.getVideoPlaybackQuality = () => ({ totalVideoFrames: s.frames, droppedVideoFrames: 0 });
     document.querySelector('[data-a-target="player-mute-unmute-button"]').addEventListener('click', () => { video.muted = !video.muted; });
     document.querySelector('[data-a-target="player-play-pause-button"]').addEventListener('click', () => { s.paused ? video.play() : video.pause(); });
+    // The browser's media controls (media keys, toolbar, lock screen) reach the player through Media Session, as on Twitch.
+    if (navigator.mediaSession) {
+        navigator.mediaSession.setActionHandler('pause', () => video.pause());
+        navigator.mediaSession.setActionHandler('play', () => video.play());
+    }
     const worker = new Worker(URL.createObjectURL(new Blob([${JSON.stringify(fakeWorkerCode)}], { type: 'text/javascript' })));
     window.__fixture = { worker, messages: [] };
     worker.addEventListener('message', e => window.__fixture.messages.push(e.data));
@@ -370,6 +377,114 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 assert.deepEqual(fake.twitch.state.gql.slice(from), ['popout']);
                 assert.equal(await ask('PlaybackAccessToken {not json'), 200);
                 assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+    });
+}
+
+// Behaviours wanted for the next version (phase 2 backlog A15, A33, A34, A35, in the knowledge file). Each test fails
+// today and is marked "todo", so the battery stays green; the fix that brings the behaviour removes the mark. Beside
+// some of them, a guard test pins what must still hold after that fix.
+
+// The browser's media controls (media keys, the toolbar's media button, the lock screen): they reach the page through
+// the Media Session handlers it registered, not as keyboard events, which a hidden tab does not get. Installed before
+// the userscript at the lowest level (the prototype), so whatever a fix wraps around it, the recorded handler is the
+// one the browser would call: window.__mediaSessionHandlers.pause() is the viewer pressing pause there.
+const mediaControls = `(() => {
+    const handlers = window.__mediaSessionHandlers = {};
+    if (typeof MediaSession === 'undefined') return;
+    const original = MediaSession.prototype.setActionHandler;
+    MediaSession.prototype.setActionHandler = function (action, handler) { handlers[action] = handler; return original.call(this, action, handler); };
+})();`;
+// The access tokens the engine asks while a break starts, after the page made the given GQL-looking request: the
+// Authorization header of each one.
+async function backupAuthsAfter(fake, url, authorization) {
+    await fake.page.evaluate(({ url, authorization }) => fetch(url, { method: 'POST', headers: { Authorization: authorization, 'Client-ID': 'fixture' },
+        body: JSON.stringify({ operationName: 'FixtureQuery', variables: {} }) }).catch(() => {}), { url, authorization });
+    const from = fake.twitch.state.gqlAuth.length;
+    await adBreak(fake);
+    const sent = fake.twitch.state.gqlAuth.slice(from);
+    assert.ok(sent.length > 0, 'backup tokens were asked');
+    return sent;
+}
+const hideTab = fake => fake.page.evaluate(() => window.__setHidden(true));
+const showTab = fake => fake.page.evaluate(() => window.__setHidden(false));
+
+for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
+    test(`${name}: phase 2, behaviours still to come`, { timeout: 300000 }, async t => {
+        const browser = await chromium.launch({ executablePath, headless: true });
+        t.after(() => browser.close());
+
+        await t.test('A15: Twitch\'s player worker reports an error but keeps polling and playing: the stream is left alone', { todo: 'phase 2 (A15): the script reloads at once today' }, async () => {
+            const fake = await openPlayer(browser);
+            try {
+                await fake.throwInWorker();
+                // Longer than the 5 s watch the fix is expected to keep before deciding (ryanbr 68.5.19, TTV-AB 28.0.2).
+                await fake.pause(7000);
+                assert.deepEqual((await player(fake)).setSrc, [], 'a playing stream is not reloaded');
+            } finally { await fake.close(); }
+        });
+
+        await t.test('A15 guard: a worker that errors, then goes quiet with the picture stuck, is still replaced', async () => {
+            const fake = await openPlayer(browser);
+            try {
+                await fake.autoPoll(0);
+                await drive(fake, { stalled: true, readyState: 2 });
+                await fake.throwInWorker();
+                await until(fake, 'the dead player is replaced', p => p.setSrc.length > 0, 9000);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('A33: identifiers seen on another service\'s GraphQL request are never used for the backup tokens', { todo: 'phase 2 (A33): any address containing "gql" is read today' }, async () => {
+            const fake = await openPlayer(browser);
+            try {
+                const sent = await backupAuthsAfter(fake, 'https://api.example.com/gql', 'OAuth other-service');
+                assert.ok(!sent.includes('OAuth other-service'), 'backup tokens asked with: ' + sent.join(', '));
+            } finally { await fake.close(); }
+        });
+
+        // Strict on purpose: the viewer's own identifier must stay on the backup tokens (a sub-only stream needs it).
+        await t.test('A33 guard: Twitch\'s own identifiers are used for the backup tokens', async () => {
+            const fake = await openPlayer(browser);
+            try {
+                const sent = await backupAuthsAfter(fake, 'https://gql.twitch.tv/gql', 'OAuth fixture-viewer');
+                assert.ok(sent.every(a => a === 'OAuth fixture-viewer'), 'backup tokens asked with: ' + sent.join(', '));
+            } finally { await fake.close(); }
+        });
+
+        await t.test('A34: a pause the viewer makes with the browser\'s media controls while the tab is hidden holds when the tab comes back', { todo: 'phase 2 (A34): the tab-return resume restarts it today' }, async () => {
+            const fake = await openPlayer(browser, { before: [hiddenTab, mediaControls] });
+            try {
+                await hideTab(fake);
+                await fake.page.evaluate(() => window.__mediaSessionHandlers.pause({ action: 'pause' }));
+                assert.equal((await player(fake)).paused, true);
+                await showTab(fake);
+                await fake.pause(1000);
+                assert.equal((await player(fake)).paused, true, 'still paused');
+            } finally { await fake.close(); }
+        });
+
+        await t.test('A34 guard: a stream Twitch paused while the tab was hidden plays again when the tab comes back', async () => {
+            const fake = await openPlayer(browser, { before: [hiddenTab, mediaControls] });
+            try {
+                await hideTab(fake);
+                // Twitch's own pause: neither input nor media controls from the viewer.
+                await fake.page.evaluate(() => document.querySelector('video').pause());
+                await showTab(fake);
+                await until(fake, 'the stream plays again', p => !p.paused, 3000);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('A35: during a break, a backup stuck at a hole in its buffer jumps past the hole, without a reload', { todo: 'phase 2 (A35): nothing recovers it before the end of the break today' }, async () => {
+            const fake = await openPlayer(browser);
+            try {
+                await adBreak(fake);
+                const { t0, seeksBefore } = await fake.page.evaluate(() => ({ t0: window.__player.time, seeksBefore: window.__player.seeks.length }));
+                await drive(fake, { stalled: true, readyState: 2, networkState: 2, ranges: [[0, t0 + 0.2], [t0 + 3, t0 + 12]] });
+                await until(fake, 'a jump past the hole', p => p.seeks > seeksBefore, 8000);
+                const to = await fake.page.evaluate(() => window.__player.seeks[window.__player.seeks.length - 1]);
+                assert.ok(to >= t0 + 3, 'jumped to ' + to + ', the hole ends at ' + (t0 + 3));
+                assert.deepEqual((await player(fake)).setSrc, [], 'no reload needed');
             } finally { await fake.close(); }
         });
     });

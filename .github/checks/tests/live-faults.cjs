@@ -7,12 +7,13 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { source: script, loadChromium, testBrowsers } = require('./helpers.cjs');
-const { USHER, openFakeTwitch, segments, allLive, sequenceOf, servedBackupFor } = require('./fake-twitch.cjs');
+const { USHER, openFakeTwitch, segments, prefetches, allLive, sequenceOf, servedBackupFor } = require('./fake-twitch.cjs');
 const chromium = loadChromium();
 
-// Every ad segment of a playlist the player received gets the engine's blank video, every live one the server's.
+// Every ad segment of a playlist the player received gets the engine's blank video, every live one the server's. The
+// segments announced ahead (low latency) count too: the player fetches them before they are listed.
 async function noAdReachesThePlayer(fake, text, what) {
-    const got = await fake.download(segments(text));
+    const got = await fake.download([...segments(text), ...prefetches(text)]);
     const leaked = got.filter(s => s.url.includes('/ad-') && !(s.type === 'video/mp4' && s.size > 0));
     assert.deepEqual(leaked, [], what + ': ad segments the player would play:\n' + text);
     assert.ok(got.filter(s => s.url.includes('/live-')).every(s => s.size === 0), what + ': live segments come from the server');
@@ -176,6 +177,25 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 assert.equal(ladder.key, 'fixture-fetched');
                 assert.doesNotMatch(ladder.text, /hev1|hvc1/, 'no HEVC variant left for the reloaded player:\n' + ladder.text);
                 assert.match(ladder.text, /avc1/);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('Twitch\'s newer master format (#EXT-X-SESSION-DATA): the stream is followed, its ads blocked, the break end seen', async () => {
+            // Twitch serves both forms (ryanbr captured this one on 1 Dec 2026; an anonymous session still got the older
+            // one on 2 Dec): a master the engine cannot read leaves every ad unfiltered.
+            const fake = await openFakeTwitch(browser, script);
+            try {
+                fake.twitch.state.masterFormat = 'session-data';
+                const master = await fake.fetchText(USHER);
+                assert.match(master.text, /#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE="/, 'the master reaches the player in its own format');
+                assert.doesNotMatch(master.text, /#EXT-X-TWITCH-INFO/);
+                assert.equal((await fake.poll()).key, 'fixture-playlist');
+                fake.twitch.state.mainAds = true;
+                const during = await timedPoll(fake, 6000);
+                assert.ok(allLive(during.text), 'a clean backup reaches the player:\n' + during.text);
+                await noAdReachesThePlayer(fake, during.text, 'newer master format');
+                fake.twitch.state.mainAds = false;
+                assert.notEqual(await fake.pollUntilBreakEnds(), null, 'the end of the break is seen');
             } finally { await fake.close(); }
         });
 

@@ -10,7 +10,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { source: script, loadChromium, testBrowsers } = require('./helpers.cjs');
-const { CHANNEL, WEAVER, openFakeTwitch, segments, allLive, sequenceOf, servedBackupFor } = require('./fake-twitch.cjs');
+const { CHANNEL, WEAVER, openFakeTwitch, segments, prefetches, allLive, sequenceOf, servedBackupFor } = require('./fake-twitch.cjs');
 const chromium = loadChromium();
 
 for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
@@ -40,6 +40,8 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             assert.equal(during.key, 'fixture-playlist', during.text);
             assert.ok(allLive(during.text), 'no ad segment reaches the player:\n' + during.text);
             assert.doesNotMatch(during.text, /twitch-stitched-ad/);
+            // Nor any ad segment announced ahead (low latency): the player fetches those before they are listed.
+            assert.deepEqual(prefetches(during.text).filter(p => p.includes('/ad-')), [], 'no ad segment announced ahead');
             assert.ok(twitch.state.gql.length > 0, 'a backup access token was asked through the page');
             assert.ok((await fake.messages()).some(m => m.key === 'UpdateAdBlockBanner' && m.hasAds === true));
             await fake.expectLine(/^Pub détectée sur fixture_channel/);
@@ -103,6 +105,8 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                     else await fake.pause(400);
                 }
                 assert.ok(withAds, 'the playlist lists the ad segments once no backup is clean');
+                // The segments announced ahead are ad segments too, and nothing blanks them: they must be gone.
+                assert.deepEqual(prefetches(withAds.text), [], 'no segment announced ahead while ads are blanked:\n' + withAds.text);
                 const got = await fake.download(segments(withAds.text));
                 const ads = got.filter(s => s.url.includes('/ad-'));
                 assert.ok(ads.every(s => s.type === 'video/mp4' && s.size > 0), 'every ad segment is replaced:\n' + JSON.stringify(ads));
@@ -197,7 +201,8 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 assert.equal(leaked.text, twitch.state.served[leaked.url], 'detection only: the playlist reaches the player as served');
                 // The worker's clue reaches the page's alarm, which writes the whole report.
                 await fake.expectLine(/^Une pub semble passer sans être bloquée : copie ces lignes pour la signaler$/);
-                await fake.expectLine(/^Indice : la playlist de fixture_channel a des segments qui ne sont pas du direct, sans annonce de pub connue du script \(titres : Amazon\|… ; annonces inconnues : twitch-renamed-ad\)$/);
+                // The unknown marker is named (the list also holds Twitch's harmless "timestamp" class today: backlog A39).
+                await fake.expectLine(/^Indice : la playlist de fixture_channel a des segments qui ne sont pas du direct, sans annonce de pub connue du script \(titres : Amazon\|… ; annonces inconnues : (?:[^)]*, )?twitch-renamed-ad(?:, [^)]*)?\)$/);
                 await fake.expectLine(/^Page : direct \/fixture_channel — script \d+\.\d+\.\d+ — coupure pub gérée par le script : non — pubs fixes : /);
             } finally {
                 twitch.state.unmarked = false;

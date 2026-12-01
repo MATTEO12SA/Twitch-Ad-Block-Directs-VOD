@@ -1,0 +1,135 @@
+'use strict';
+// Tests of the tests: each mutant is a copy of the script with one bug put in on purpose, the kind of regression a
+// change could bring. Every check file runs on each copy (VAFT_TEST_SCRIPT, VAFT_TEST_MUTANT=1: the checks that only
+// guard the exact text, fingerprint and documented changes, are skipped). A mutant that no check notices is a hole in
+// the battery. usage: node mutants.cjs [--node-only] [--all-files] [mutant ids...]   (browser files need
+// VAFT_TEST_NODE_MODULES; --all-files runs every file on each mutant, to see which ones notice it)
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const scriptPath = path.join(__dirname, '..', '..', 'vaft.user.js');
+const NODE_FILES = ['tests/release.test.cjs', 'tests/engine.test.cjs', 'tests/vod.test.cjs', 'tests/client-ads.test.cjs', 'tests/alarm.test.cjs'];
+// Quickest first: each mutant stops at the first file that sees it.
+const BROWSER_FILES = ['tests/live-engine.cjs', 'tests/live-faults.cjs', 'tests/native-xhr.cjs', 'tests/page-player.cjs'];
+
+// [id, what the bug does, [[text in the script, replacement, which occurrence], ...]]. Without an occurrence number,
+// the text must appear exactly once.
+const MUTANTS = [
+    // Live engine, in the player's worker.
+    ['detection-off', 'aucune pub n\'est jamais détectée', [['return AdSignifiers.some((s) => s && textStr.includes(s));', 'return false;']]],
+    ['secours-jamais-pris', 'un flux de secours propre n\'est jamais choisi', [['if (!backupHasAds && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) {', 'if (false) {']]],
+    ['segments-pub-passent', 'les segments de pub ne sont plus remplacés par la vidéo vide', [['                AdSegmentCache.set(segmentUrl, Date.now());\n                hasStrippedAdSegments = true;', '                hasStrippedAdSegments = true;']]],
+    ['video-vide-cassee', 'la vidéo vide qui remplace une pub est vide pour de bon (0 octet)', [['                    return new Response(BLANK_MP4);', '                    return new Response(new Blob([]));']]],
+    ['fin-de-pub-jamais', 'la fin de la pub n\'est jamais vue', [['                streamInfo.IsShowingAd = false;\n                streamInfo.IsStrippingAdSegments = false;', '                streamInfo.IsStrippingAdSegments = false;']]],
+    ['rechargement-fin-oublie', 'pas de rechargement en fin de pub après un flux de secours', [['                    if (streamInfo.LastCommittedBackupPlayerType) {\n                        const isAutoplay', '                    if (false) {\n                        const isAutoplay']]],
+    ['rechargement-fin-coupe', 'pas de rechargement en fin de pub après des segments vidés', [['const shouldReload = streamInfo.IsUsingModifiedM3U8 || (ReloadPlayerAfterAd && !cycleRescuedCleanly);', 'const shouldReload = false;']]],
+    ['renumerotation-off', 'le flux de secours n\'est plus renuméroté', [['    function shiftMediaSequence(m3u8, offset) {\n        if (!offset) {', '    function shiftMediaSequence(m3u8, offset) {\n        if (true) {']]],
+    ['renumerotation-par-dates', 'renumérotation par les dates seulement (méthode de la 38.1.0)', [['if (!isNaN(live.base) && !isNaN(backup.base)) {', 'if (false) {']]],
+    ['live-sequence-decale', 'TWITCH-LIVE-SEQUENCE décalé lui aussi (défaut de la 38.1.0)', [['        if (drop > 0) {\n            m3u8 = m3u8.replace(/#EXT-X-TWITCH-LIVE-SEQUENCE:(\\d+)/, (match, seq) => \'#EXT-X-TWITCH-LIVE-SEQUENCE:\' + (parseInt(seq) + drop));', '        if (true) {\n            m3u8 = m3u8.replace(/#EXT-X-TWITCH-LIVE-SEQUENCE:(\\d+)/, (match, seq) => \'#EXT-X-TWITCH-LIVE-SEQUENCE:\' + (parseInt(seq) + offset + drop));']]],
+    ['sessions-jetees', 'une session de secours avec pub n\'est plus gardée (nouveau jeton à chaque relevé)', [['if (KeepBackupSessions && Date.now() - streamInfo.BackupSessionAdSince[playerType] < BackupSessionMaxAdAgeMs) {', 'if (false) {']]],
+    ['page-pas-prevenue', 'la page n\'est pas prévenue que tous les secours ont des pubs', [['allBackupsAdLaden: streamInfo.AllBackupsAdLaden// MATTEO12SA', 'allBackupsAdLaden: false// MATTEO12SA']]],
+    ['flux-non-suivi-ignore', 'une pub dans un flux non suivi ne fait plus recharger', [['        UntrackedAdReloadAskedAt = now;\n        return true;', '        UntrackedAdReloadAskedAt = now;\n        return false;']]],
+    ['flux-non-suivi-en-boucle', 'les rechargements pour flux non suivi ne sont plus limités côté Worker', [['now - UntrackedAdReloadAskedAt < 30000) return false;', 'now - UntrackedAdReloadAskedAt < 0) return false;']]],
+    ['incrustation-passe', 'la pub en incrustation (twitch-maf-ad) n\'est plus retirée', [['if (!RemoveClientAdSlotMarkers || !streamInfo || !textStr.includes(\'twitch-maf-ad\')) {', 'if (true) {']]],
+    ['incrustation-prise-pour-coupure', 'le marqueur de pub en incrustation déclenche une coupure de pub', [['scope.AdSignifiers = [\'stitched-ad\', \'EXT-X-CUE-OUT\', \'twitch-stitched\'];', 'scope.AdSignifiers = [\'stitched-ad\', \'EXT-X-CUE-OUT\', \'twitch-stitched\', \'twitch-maf-ad\'];']]],
+    ['indice-alarme-muet','le moteur ne signale plus les segments de pub inconnus', [['        postMessage({ key: \'MissedAdAlarm\', clue });', '        void clue;']]],
+    ['vieux-segments-rejoues', 'des segments de secours trop vieux sont rejoués', [['recoveryAgeMs > RecoverySegmentsMaxAgeMs', 'recoveryAgeMs > Infinity']]],
+    ['flux-en-pause-oublie', 'un direct en pause est oublié au bout de 30 min (ses pubs passent à la reprise)', [['((now - streamInfo.LastSeenAt) > StreamInfoMaxAgeMs && anotherStreamActive)', '((now - streamInfo.LastSeenAt) > StreamInfoMaxAgeMs)']]],
+    ['erreur-pendante', 'une erreur de traitement laisse la demande de playlist sans réponse', [['return processAfter(response);// MATTEO12SA: chain it', 'processAfter(response); return new Promise(() => {});// MATTEO12SA: chain it', 1]]],
+    ['type-de-jeton-libre', 'le jeton du lecteur n\'est plus demandé en type popout', [['if (ForceAccessTokenPlayerType && typeof init.body === \'string\'', 'if (false && typeof init.body === \'string\'']]],
+    ['reponse-204-plante', 'une réponse 204/304 relayée au lecteur plante', [['new Response(nullBodyStatus ? null : responseData.body, {', 'new Response(responseData.body, {']]],
+    ['deux-moteurs', 'deux vaft tournent ensemble (garde de version d\'avant la 38.1.1)', [['if (typeof window.twitchAdSolutionsVersion !== \'undefined\') {// MATTEO12SA 38.1.1', 'if (typeof window.twitchAdSolutionsVersion !== \'undefined\' && window.twitchAdSolutionsVersion >= 10000) {// MATTEO12SA 38.1.1']]],
+    // Not a mutant: tooSoonSinceLastReload only picks a journal line (the end-of-break reload bypasses the cooldown on
+    // purpose), so breaking it changes nothing anyone could see. Kept out so that the score stays honest.
+    // Live engine, on the page.
+    ['auto-fige', 'la qualité « Auto » est figée après une pub (défaut A23)', [['if (!autoQuality && player?.core?.state?.quality?.group) {', 'if (player?.core?.state?.quality?.group) {']]],
+    ['copie-reglages-perimee', 'un réglage effacé se lit encore avec son ancienne valeur', [['                    cachedValues.set(key, null);', '                    void key;']]],
+    ['son-coupe-oublie', 'le son coupé par la personne revient après un rechargement', [['if (playerVideo && playerVideo.muted && !userIntendedMute && !playerBufferState.userMuteIntent) {', 'if (playerVideo && playerVideo.muted) {']]],
+    ['pause-ignoree', 'une pause faite par la personne est relancée par le script', [['            if (playerBufferState.userPauseIntent) {\n                if (!playerBufferState.loggedPauseIntent) {', '            if (false) {\n                if (!playerBufferState.loggedPauseIntent) {']]],
+    ['surveillance-doublee', 'la surveillance du lecteur se dédouble (défaut corrigé en 38.0.1)', [['        clearTimeout(monitorPlayerBuffering.timer);\n        monitorPlayerBuffering.timer = setTimeout(monitorPlayerBuffering, nextDelay);', '        setTimeout(monitorPlayerBuffering, nextDelay);']]],
+    ['onglet-cache-avoue', 'Twitch voit l\'onglet caché (et baisse en 360p)', [['    function keepPageVisibleForTwitch() {\n        try {', '    function keepPageVisibleForTwitch() {\n        return;\n        try {']]],
+    ['demarrage-tardif-ignore', 'un script arrivé après le lecteur ne le répare plus', [['    function checkUnhookedPlayerWorker(player, isLive) {', '    function checkUnhookedPlayerWorker(player, isLive) {\n        return;']]],
+    ['lecteur-mort-ignore', 'un lecteur mort après un rechargement n\'est plus remplacé', [['            doTwitchPlayerTask(false, true, \'error-recovery\');', '            void 0;']]],
+    ['lecteur-mort-en-boucle', 'les remplacements du lecteur mort ne sont plus limités', [['            if (recoveries.length >= 2) {', '            if (recoveries.length >= 200) {']]],
+    ['mort-en-pause-laisse', 'un lecteur mort qui paraît en pause n\'est plus remplacé', [['if (wasPaused && !(isReload && reloadKind === \'error-recovery\')) {', 'if (wasPaused) {']]],
+    ['image-figee-ignoree', 'une image figée après une pub (le son continue) n\'est plus relancée', [['if (playerBufferState.wedgeEvidence >= 6) {', 'if (playerBufferState.wedgeEvidence >= 6000) {']]],
+    ['image-figee-onglet-cache', 'l\'image figée est « réparée » aussi dans un onglet caché', [['const wedgeTabHidden = isPageHidden() && !document.pictureInPictureElement;', 'const wedgeTabHidden = false;']]],
+    ['donnees-jamais-vues', 'le lecteur bloqué n\'est plus secouru (hasHadData jamais vrai)', [['                        playerBufferState.hasHadData = true;', '                        playerBufferState.hasHadData = false;']]],
+    ['derive-sur-vod', 'la correction de retard s\'applique aussi aux VOD', [['if (playerVideo && !isKnownNotLive && playerVideo.buffered.length > 0', 'if (playerVideo && playerVideo.buffered.length > 0']]],
+    ['bandeau-vide', 'le bandeau « Pub bloquée » n\'a plus de texte', [['adBlockDiv.P.textContent = \'Pub bloquée\';', 'adBlockDiv.P.textContent = \'\';']]],
+    // VOD module.
+    ['vod-rien-bloque', 'plus aucune pub VOD n\'est bloquée', [['if (params.get(\'rt\') !== \'vast3\' || !', 'if (true || params.get(\'rt\') !== \'vast3\' || !']]],
+    ['vod-midroll-oublie', 'les mid-rolls VOD passent', [['![\'preroll\', \'midroll\'].includes(params.get(\'bp\'))', '![\'preroll\'].includes(params.get(\'bp\'))']]],
+    ['vod-trop-large', 'le filtre VOD touche aussi le direct', [['[\'ARCHIVE\', \'HIGHLIGHT\'].includes(details?.v)', 'true']]],
+    // Client-side ads.
+    ['pub-pause-passe', 'la pub à la pause n\'est plus refusée', [['if (!href.includes(\'PAUSE_ADS\')) return false;', 'return false;']]],
+    ['gestionnaire-accepte', 'le gestionnaire de pubs de Twitch n\'est plus refusé', [['try { manager.decline(DeclineReason, { sendEvent: false }); } catch {}', 'try { void DeclineReason; } catch {}']]],
+    // Missed-ad alarm.
+    ['alarme-etiquette-muette', 'l\'étiquette de pub de Twitch ne donne plus l\'alarme', [['now - watch.since >= 2000 && now - watch.lastAt >= 60000', 'now - watch.since >= 2e9 && now - watch.lastAt >= 60000']]],
+    ['alarme-apres-pub', 'fausse alarme juste après une pub bloquée', [['const afterBreak = now - lastBlockingAt < 15000;', 'const afterBreak = false;']]],
+    ['alarme-retrecie-muette', 'l\'image rétrécie ne donne plus l\'alarme', [['return ratio < 0.9 && sameShape ?', 'return ratio < 0 && sameShape ?']]]
+];
+
+const args = process.argv.slice(2);
+const nodeOnly = args.includes('--node-only');
+const allFiles = args.includes('--all-files');
+const only = args.filter(a => !a.startsWith('--'));
+const files = nodeOnly ? NODE_FILES : [...NODE_FILES, ...BROWSER_FILES.filter(f => fs.existsSync(path.join(__dirname, f)))];
+const original = fs.readFileSync(scriptPath, 'utf8').replace(/\r\n/g, '\n');
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vaft-mutants-'));
+// TAP output, whose "not ok N - name" lines name each failing check (Node's default output changes between versions).
+const runFile = (testFile, script) => spawnSync(process.execPath, ['--test', '--test-reporter=tap', testFile], {
+    cwd: __dirname, encoding: 'utf8', timeout: 600000,
+    env: { ...process.env, VAFT_TEST_SCRIPT: script, VAFT_TEST_MUTANT: '1' }
+});
+// Every file must pass on the script as it is (same skips): a file that fails anyway (Playwright missing, a browser
+// that does not start, a flaky check) would make every mutant look seen.
+const intact = path.join(dir, 'intact.user.js');
+fs.writeFileSync(intact, original);
+for (const testFile of files) {
+    const run = runFile(testFile, intact);
+    if (run.status !== 0) {
+        console.log('Le fichier ' + testFile + ' échoue déjà sur le script intact : mesure impossible.\n' + (run.stdout || '').split('\n').filter(l => /not ok|Error|Cannot find/.test(l)).slice(0, 8).join('\n'));
+        fs.rmSync(dir, { recursive: true, force: true });
+        process.exit(2);
+    }
+}
+const results = [];
+for (const [id, what, pairs] of MUTANTS) {
+    if (only.length && !only.includes(id)) continue;
+    let mutated = original;
+    let problem = '';
+    for (const [from, to, occurrence] of pairs) {
+        const parts = mutated.split(from);
+        const count = parts.length - 1;
+        if (occurrence ? count < occurrence : count !== 1) { problem = 'texte trouvé ' + count + ' fois : ' + from.slice(0, 60); break; }
+        const at = occurrence || 1;
+        mutated = parts.slice(0, at).join(from) + to + parts.slice(at).join(from);
+    }
+    const file = path.join(dir, id + '.user.js');
+    fs.writeFileSync(file, mutated);
+    if (!problem && spawnSync(process.execPath, ['--check', file]).status !== 0) problem = 'copie illisible';
+    if (problem) { results.push({ id, what, killers: [], problem }); console.log('?? ' + id + ' : ' + problem); continue; }
+    const killers = [];
+    let unclear = '';
+    for (const testFile of files) {
+        const run = runFile(testFile, file);
+        if (run.status !== 0) {
+            // Seen only when a named check failed: a file that crashed or ran past its time says nothing about the bug.
+            const failed = [...(run.stdout || '').matchAll(/^\s*not ok \d+ - (.+)$/gm)].map(m => m[1]).filter(n => !/^tests[\\/]/.test(n));
+            if (!failed.length) { unclear = path.basename(testFile) + (run.signal ? ' a dépassé son délai' : ' s\'est arrêté sans test en échec'); continue; }
+            killers.push(path.basename(testFile) + ' (' + failed.slice(0, 3).join(' | ') + ')');
+            // Seen once is enough, unless every file that sees it is wanted (--all-files, for an audit).
+            if (!allFiles) break;
+        }
+    }
+    const verdict = killers.length || !unclear ? '' : 'résultat incertain : ' + unclear;
+    results.push({ id, what, killers, problem: verdict });
+    console.log((killers.length ? 'vu  ' : verdict ? '??  ' : 'RATÉ') + ' ' + id + ' — ' + what + (killers.length ? '\n       par ' + killers.join('\n       et  ') : verdict ? ' (' + verdict + ')' : ''));
+}
+fs.rmSync(dir, { recursive: true, force: true });
+const survivors = results.filter(r => !r.killers.length && !r.problem);
+console.log('\n' + (results.length - survivors.length) + ' bug(s) vu(s) sur ' + results.length + (survivors.length ? ' ; jamais vus : ' + survivors.map(r => r.id).join(', ') : ''));
+process.exitCode = survivors.length || results.some(r => r.problem) ? 1 : 0;

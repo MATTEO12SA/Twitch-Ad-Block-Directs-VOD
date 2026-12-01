@@ -3,222 +3,21 @@
 // Live engine, end to end, against a fake Twitch served by the test itself (no request leaves the machine).
 // The page creates a player worker from a blob URL as Twitch does; the userscript's Worker hook rebuilds it with the
 // engine's code, so everything the real worker carries (serialized functions, options, message relay) runs here.
-// The fake worker plays the player's part: it reads the master playlist, then polls the media playlist and posts
-// back what it received, and downloads segments on demand. Each phase changes what the fake servers answer: clean
-// live, a stitched ad, a backup stream with or without ads, a "stream shrinks" marker.
+// The fake Twitch and the fake player worker are in fake-twitch.cjs. The fake worker plays the player's part: it
+// reads the master playlist, then polls the media playlist and posts back what it received, and downloads segments
+// on demand. Each phase changes what the fake servers answer: clean live, a stitched ad, a backup stream with or
+// without ads, a "stream shrinks" marker. When Twitch misbehaves: live-faults.cjs; the page side: page-player.cjs.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const { source, loadChromium, testBrowsers } = require('./helpers.cjs');
+const { source: script, loadChromium, testBrowsers } = require('./helpers.cjs');
+const { CHANNEL, WEAVER, openFakeTwitch, segments, allLive, sequenceOf, servedBackupFor } = require('./fake-twitch.cjs');
 const chromium = loadChromium();
-// VAFT_TEST_SCRIPT runs the same checks on another version of the script (e.g. an older release).
-const script = process.env.VAFT_TEST_SCRIPT ? fs.readFileSync(process.env.VAFT_TEST_SCRIPT, 'utf8') : source;
-
-const CHANNEL = 'fixture_channel';
-const WEAVER = 'https://video-weaver.fixture.hls.ttvnw.net/v1/playlist/';
-const EDGE = 'https://video-edge.fixture.abs.hls.ttvnw.net/v1/segment/';
-
-// Fake Twitch: what each server answers, switched by the test between phases.
-function fakeTwitch() {
-    // served: last body per media playlist URL (the main one the player polls, and the backups the engine reads).
-    // unmarked: ad segments in the live playlist without any known ad marker (a marker Twitch would have renamed).
-    // backupBehind: the backup playlists number the same moments this much lower than the live one (38.1.0); their
-    // EXT-X-TWITCH-LIVE-SEQUENCE stays the same on every token (Purple B-054). backupSkewMs: added to the backups' dates
-    // (38.1.1: the page dates a segment up to 1.6 s apart from the backups after stitched breaks, B-057).
-    // mainAdsFrom: the ad segments of the live playlist start at this index (a midroll at the end of the playlist).
-    const state = { mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, backupSkewMs: 0, mainAdsFrom: 0, seq: 1000, gql: [], served: {}, unknown: [] };
-    // Segment n of the stream starts at now(n): 2 s segments, the date the playlists give for each one.
-    const now = (k = 0) => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + (state.seq + k) * 2000).toISOString();
-    const master = kind => ['#EXTM3U',
-        '#EXT-X-TWITCH-INFO:NODE="fixture",SERVER-TIME="1795990000.000",USER-IP="0.0.0.0"',
-        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60 (source)",AUTOSELECT=YES,DEFAULT=YES',
-        '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",VIDEO="chunked",FRAME-RATE=60.000',
-        WEAVER + kind + '-chunked.m3u8',
-        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p60",NAME="720p60",AUTOSELECT=YES,DEFAULT=YES',
-        '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="720p60",FRAME-RATE=60.000',
-        WEAVER + kind + '-720p60.m3u8', ''].join('\n');
-    const media = (withAds, { behind = 0, skewMs = 0, adsFrom = 0 } = {}) => {
-        const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + (state.seq - behind),
-            '#EXT-X-TWITCH-LIVE-SEQUENCE:' + state.seq,
-            '#EXT-X-DATERANGE:ID="source-' + state.seq + '",CLASS="twitch-stream-source",START-DATE="' + now() + '",END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="live"'];
-        if (withAds) {
-            lines.push('#EXT-X-DATERANGE:ID="stitched-ad-' + state.seq + '",CLASS="twitch-stitched-ad",START-DATE="' + now() + '",DURATION=30.000,' +
-                'X-TV-TWITCH-AD-POD-LENGTH="1",X-TV-TWITCH-AD-POD-POSITION="0",X-TV-TWITCH-AD-ROLL-TYPE="PREROLL",X-TV-TWITCH-AD-AD-SESSION-ID="fixture"');
-        }
-        if (state.maf) {
-            lines.push('#EXT-X-DATERANGE:ID="maf-ad-' + state.seq + '",CLASS="twitch-maf-ad",START-DATE="' + now() + '",PLANNED-DURATION=60.000,END-ON-NEXT=YES,X-TTV-MAF-AD-PRIMARY-POD="6"');
-        }
-        if (state.unmarked && !withAds) {
-            lines.push('#EXT-X-DATERANGE:ID="renamed-' + state.seq + '",CLASS="twitch-renamed-ad",START-DATE="' + now() + '",DURATION=30.000');
-        }
-        for (let k = 0; k < 4; k++) {
-            const ad = (withAds && k >= adsFrom) || (state.unmarked && k >= 2);
-            lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(Date.parse(now(k)) + skewMs).toISOString());
-            lines.push(ad ? '#EXTINF:2.000,Amazon|fixture' : '#EXTINF:2.000,live');
-            lines.push(EDGE + (ad ? 'ad-' : 'live-') + (state.seq + k) + '.ts');
-        }
-        return lines.join('\n') + '\n';
-    };
-    // Media playlists the engine never registered (38.1.0): a stray live one and a VOD, both with an ad, and the
-    // variants of a mini-player (picture-by-picture) master.
-    const untrackedMedia = name => name === 'vod' ? media(true) + '#EXT-X-ENDLIST\n' : media(true);
-    async function handle(route) {
-        const request = route.request();
-        const url = new URL(request.url());
-        const reply = (body, contentType = 'application/vnd.apple.mpegurl', status = 200) =>
-            route.fulfill({ status, contentType, body, headers: { 'Access-Control-Allow-Origin': '*' } });
-        if (request.isNavigationRequest()) return reply('<!doctype html><title>Fake Twitch</title>', 'text/html');
-        if (url.hostname === 'usher.ttvnw.net') {
-            if (url.searchParams.get('player_type') === 'picture-by-picture') return reply(master('pbyp'));
-            const backup = (url.searchParams.get('token') || '').startsWith('backup-');
-            return reply(master(backup ? 'backup' : 'main'));
-        }
-        if (url.href.startsWith(WEAVER)) {
-            const untracked = url.pathname.match(/\/(stray|vod|pbyp)-/)?.[1];
-            if (untracked) return reply(untrackedMedia(untracked));
-            const backup = url.pathname.includes('/backup-');
-            state.seq += 1;
-            const body = backup ? media(state.backupAds, { behind: state.backupBehind, skewMs: state.backupSkewMs })
-                : media(state.mainAds, { adsFrom: state.mainAdsFrom });
-            state.served[url.href] = body;
-            return reply(body);
-        }
-        if (url.hostname === 'gql.twitch.tv') {
-            let playerType = '';
-            try { playerType = JSON.parse(request.postData() || '{}')?.variables?.playerType || ''; } catch {}
-            state.gql.push(playerType);
-            return reply(JSON.stringify({ data: { streamPlaybackAccessToken: { value: 'backup-' + playerType, signature: 'fixture' } } }), 'application/json');
-        }
-        if (url.href.startsWith(EDGE)) return reply('', 'video/mp2t');
-        state.unknown.push(url.origin + url.pathname);
-        return reply('', 'text/plain', 404);
-    }
-    return { state, handle };
-}
-
-// The fake player worker: reads the master playlist once, then fetches the media playlist on each 'poll', and
-// downloads segments on demand to see what the player would really get for each one.
-const fakeWorkerCode = `
-self.addEventListener('message', async (event) => {
-    if (event.data && event.data.key === 'fixture-segments') {
-        const out = [];
-        for (const url of event.data.urls) {
-            try {
-                const response = await fetch(url);
-                const body = await response.blob();
-                out.push({ url, type: response.headers.get('content-type') || body.type, size: body.size });
-            } catch (err) {
-                out.push({ url, type: 'error: ' + String(err && err.message || err), size: 0 });
-            }
-        }
-        postMessage({ key: 'fixture-segments', out });
-        return;
-    }
-    if (event.data && event.data.key === 'fixture-fetch') {
-        try {
-            postMessage({ key: 'fixture-fetched', text: await (await fetch(event.data.url)).text() });
-        } catch (err) {
-            postMessage({ key: 'fixture-error', text: String(err && err.message || err) });
-        }
-        return;
-    }
-    if (!event.data || event.data.key !== 'fixture-poll') return;
-    try {
-        if (!self.mediaUrl) {
-            const master = await (await fetch('https://usher.ttvnw.net/api/channel/hls/${CHANNEL}.m3u8?allow_source=true&token=main&sig=fixture')).text();
-            self.mediaUrl = master.split('\\n').find(line => line.startsWith('https://'));
-        }
-        const text = await (await fetch(self.mediaUrl)).text();
-        postMessage({ key: 'fixture-playlist', url: self.mediaUrl, text });
-    } catch (err) {
-        postMessage({ key: 'fixture-error', text: String(err && err.message || err) });
-    }
-});`;
-
-const segments = text => text.split('\n').filter(l => l.startsWith('https://'));
-const allLive = text => segments(text).length > 0 && segments(text).every(s => s.includes('/live-'));
-const sequenceOf = (text, tag = 'MEDIA-SEQUENCE') => Number(text.match(new RegExp('#EXT-X-' + tag + ':(\\d+)'))?.[1]);
-// The backup body the fake served for a playlist the player received (same segments).
-const servedBackupFor = (twitch, text) => Object.entries(twitch.state.served)
-    .find(([url, body]) => url.includes('/backup-') && segments(body).join() === segments(text).join())?.[1];
-
-// A page of the fake Twitch with the userscript, its fake player worker, and helpers to drive and read it.
-async function openFakeTwitch(browser, storage = {}) {
-    const context = await browser.newContext({ serviceWorkers: 'block' });
-    const twitch = fakeTwitch();
-    await context.route('**/*', twitch.handle);
-    await context.addInitScript(values => { for (const [k, v] of Object.entries(values)) localStorage.setItem(k, v); }, storage);
-    await context.addInitScript({ content: script });
-    const page = await context.newPage();
-    // Console text is "%cMATTEO12SA%c %s <tag style> <line style> <text>": the text is the last argument.
-    const consoleLines = [];
-    const waiters = [];
-    page.on('console', async m => {
-        if (!m.text().startsWith('%cMATTEO12SA%c %s')) return;
-        const args = m.args();
-        let line;
-        try { line = String(await args[args.length - 1].jsonValue()); } catch { return; }
-        consoleLines.push(line);
-        for (const w of [...waiters]) if (w.pattern.test(line)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(true); }
-    });
-    const pageErrors = [];
-    page.on('pageerror', e => pageErrors.push(e.message));
-    await page.goto('https://www.twitch.tv/' + CHANNEL);
-    await page.evaluate(code => {
-        const worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
-        window.__fixture = { worker, messages: [] };
-        worker.addEventListener('message', e => window.__fixture.messages.push(e.data));
-    }, fakeWorkerCode);
-    const ask = (message, answers) => page.evaluate(({ message, answers }) => new Promise(resolve => {
-        const { worker } = window.__fixture;
-        const done = e => {
-            if (!answers.includes(e.data?.key)) return;
-            worker.removeEventListener('message', done);
-            resolve(e.data);
-        };
-        worker.addEventListener('message', done);
-        worker.postMessage(message);
-        // A worker the engine broke never answers: give up after 15 s with an answer the checks can report.
-        setTimeout(() => { worker.removeEventListener('message', done); resolve({ key: 'fixture-timeout', text: 'no answer from the player worker in 15 s', out: [] }); }, 15000);
-    }), { message, answers });
-    const fake = {
-        twitch, page, context, consoleLines, pageErrors,
-        poll: () => ask({ key: 'fixture-poll' }, ['fixture-playlist', 'fixture-error']),
-        // A request of the player worker for any URL (38.1.0: playlists the engine never registered).
-        fetchText: url => ask({ key: 'fixture-fetch', url }, ['fixture-fetched', 'fixture-error']),
-        // What the player gets for each segment: the server's answer, or the engine's blank video for an ad segment.
-        download: async urls => (await ask({ key: 'fixture-segments', urls }, ['fixture-segments'])).out,
-        // Messages the engine sent to the page, from the given index on (each phase looks at its own).
-        messages: (from = 0) => page.evaluate(from => window.__fixture.messages.slice(from)
-            .filter(m => !String(m?.key).startsWith('fixture-')).map(m => ({ key: m.key, hasAds: m.hasAds, kind: m.kind, allBackupsAdLaden: m.allBackupsAdLaden })), from),
-        messageCount: () => page.evaluate(() => window.__fixture.messages.length),
-        pause: ms => page.waitForTimeout(ms),
-        // Console lines arrive asynchronously: resolves true when one matches, false after the delay.
-        waitForLine: (pattern, ms = 3000) => consoleLines.some(l => pattern.test(l)) ? Promise.resolve(true) : new Promise(resolve => {
-            const waiter = { pattern, resolve };
-            waiters.push(waiter);
-            setTimeout(() => { const i = waiters.indexOf(waiter); if (i !== -1) { waiters.splice(i, 1); resolve(false); } }, ms);
-        }),
-        expectLine: async pattern => assert.ok(await fake.waitForLine(pattern), 'console line ' + pattern + ' expected; console:\n' + consoleLines.join('\n')),
-        // Polls like the player until the engine asks for the end-of-break reload (null after 20 polls).
-        pollUntilBreakEnds: async () => {
-            const from = await fake.messageCount();
-            for (let i = 0; i < 20; i++) {
-                await fake.pause(400);
-                await fake.poll();
-                if ((await fake.messages(from)).some(m => m.key === 'ReloadPlayer')) return from;
-            }
-            return null;
-        }
-    };
-    return fake;
-}
 
 for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
     test(`${name}: live engine against a fake Twitch`, { timeout: 180000 }, async t => {
         const browser = await chromium.launch({ executablePath, headless: true });
         t.after(() => browser.close());
-        const fake = await openFakeTwitch(browser);
+        const fake = await openFakeTwitch(browser, script);
         const { twitch } = fake;
 
         await t.test('the worker is rebuilt with the engine, and a clean live playlist reaches the player as served', async () => {
@@ -328,7 +127,10 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             }
         });
 
-        await t.test('the "stream shrinks" marker is removed from a live playlist, segments untouched', async () => {
+        await t.test('the "stream shrinks" marker is removed from a live playlist, segments untouched, and starts no ad break', async () => {
+            await fake.pause(1600);
+            const from = await fake.messageCount();
+            const linesBefore = fake.consoleLines.length;
             twitch.state.maf = true;
             try {
                 const withMarker = await fake.poll();
@@ -336,6 +138,10 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 assert.doesNotMatch(withMarker.text, /twitch-maf-ad/);
                 assert.deepEqual(segments(withMarker.text), segments(twitch.state.served[withMarker.url]));
                 await fake.expectLine(/^Pub en incrustation empêchée sur fixture_channel/);
+                // The marker announces Twitch's own overlay ad, not a stitched break: no backup, no banner, no reload.
+                await fake.poll();
+                assert.ok(!(await fake.messages(from)).some(m => m.hasAds === true || m.key === 'ReloadPlayer'), 'no ad break for the marker');
+                assert.ok(!fake.consoleLines.slice(linesBefore).some(l => /^Pub détectée/.test(l)), fake.consoleLines.slice(linesBefore).join('\n'));
             } finally {
                 twitch.state.maf = false;
             }
@@ -412,14 +218,14 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             });
             // Shown after the label has held 2 s (checked once a second, so up to 3 s); each line of the report arrives on its own.
             const label = /^Indice : étiquette de pub de Twitch affichée \(video-ad-label : « Pub »\)$/;
-            assert.ok(await fake.waitForLine(label, 6000), 'console line ' + label + ' expected; console:\n' + fake.consoleLines.join('\n'));
+            await fake.expectLine(label, 6000);
             await fake.expectLine(/^Page : direct \/fixture_channel — script \S+ — coupure pub gérée par le script : non — pubs fixes : /);
             await fake.expectLine(/^Vidéos sur la page : /);
             await fake.expectLine(/^Demandes de pub parties ces 2 dernières minutes : /);
         });
 
         await t.test('opt-out: with matteo12sa_blockShrinkAds = false the marker reaches the player', async () => {
-            const optOut = await openFakeTwitch(browser, { matteo12sa_blockShrinkAds: 'false' });
+            const optOut = await openFakeTwitch(browser, script, { storage: { matteo12sa_blockShrinkAds: 'false' } });
             try {
                 optOut.twitch.state.maf = true;
                 const kept = await optOut.poll();
@@ -432,7 +238,7 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
         });
 
         await t.test('opt-out: the backup renumbering and the untracked-playlist reload can be switched off', async () => {
-            const optOut = await openFakeTwitch(browser, { matteo12sa_alignBackupSequence: 'false', matteo12sa_untrackedReload: 'false' });
+            const optOut = await openFakeTwitch(browser, script, { storage: { matteo12sa_alignBackupSequence: 'false', matteo12sa_untrackedReload: 'false' } });
             try {
                 await optOut.poll();
                 optOut.twitch.state.backupBehind = 10;

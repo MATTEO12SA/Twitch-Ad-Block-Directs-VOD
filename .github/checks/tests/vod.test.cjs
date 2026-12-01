@@ -5,7 +5,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
-const { vodSource, addonSource, makeAdUrl } = require('./helpers.cjs');
+const { vodSource, addonSource, makeAdUrl, isMutant } = require('./helpers.cjs');
 function realm(href = 'https://www.twitch.tv/videos/123456789', framed = false) {
     const calls = [];
     function Xhr() {}
@@ -19,7 +19,7 @@ function realm(href = 'https://www.twitch.tv/videos/123456789', framed = false) 
     return { context, window, Xhr, calls, logs, nativeOpen, run: code => vm.runInContext(code, context) };
 }
 
-test('VOD module differs from the tested add-on only by its documented changes', () => {
+test('VOD module differs from the tested add-on only by its documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const guard = "    // Keep the scope of the validated companion's @match rules.\n" +
         "    if (window.location.origin !== 'https://www.twitch.tv' && window.location.origin !== 'https://twitch.tv') return;\n\n";
     assert.ok(vodSource.includes(guard));

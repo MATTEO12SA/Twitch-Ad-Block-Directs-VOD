@@ -1,5 +1,44 @@
 # Journal des versions
 
+## 38.1.0 — 1er décembre 2026
+
+Trois corrections du flux de secours, présentes chez [Helli24/TwitchAdSolutions](https://github.com/Helli24/TwitchAdSolutions) et [xBandaku/TwitchAdSolutions](https://github.com/xBandaku/TwitchAdSolutions) (licence MIT), reprises après une comparaison complète des trois scripts.
+
+- **Image figée au début des pubs :**
+  - Le problème : un flux de secours peut numéroter ses morceaux de vidéo plus bas que le direct pour le même moment. Le lecteur croit alors les avoir déjà lus et n'ajoute rien tant que les numéros n'ont pas rattrapé les siens, si bien que l'image reste figée 10 à 30 secondes au début de la pub.
+  - La correction : le script renumérote le flux de secours d'après l'heure de chaque morceau, pour qu'il continue le direct sans trou.
+  - Même approche que Helli24 68.8.0 (constaté sur ses journaux réels) et xBandaku 68.5.45.
+- **Quand Twitch met des pubs sur tous les flux de secours** (comme les 24 et 25 novembre) :
+  - le script garde la session d'un flux de secours qui a des pubs (jusqu'à 60 secondes de pub) au lieu d'en redemander une nouvelle à chaque relevé. Chaque nouvelle session commençait par sa propre pub, donc n'était jamais propre : Helli24 a relevé 66 demandes en 30 secondes ;
+  - il reste sur le même flux au lieu de sauter d'un flux avec pub à un autre ;
+  - il ne recharge plus le lecteur pendant la pub, car chaque rechargement relançait une pub.
+
+  Dans ce cas, l'image reste figée pendant la pub, comme avant, et revient à la fin. Même approche que Helli24 68.13.0 et 68.14.0.
+- **Pub dans un flux non suivi :**
+  - Le cas : le lecteur lit un direct que le script n'a pas pu suivre, et ce flux annonce une pub. Avant, elle passait sans filtre.
+  - La correction : le script recharge le lecteur pour suivre ce flux à nouveau, au plus une fois toutes les 30 secondes et deux fois en 10 minutes. Si ça ne suffit pas, une ligne orange demande de recharger l'onglet.
+  - Les VOD et le mini-lecteur de Twitch ne sont pas concernés.
+  - Même approche que Helli24 68.11.0 et xBandaku 68.5.45.
+- **Retour en arrière, changement par changement :** taper l'une de ces lignes dans la console, puis recharger : `localStorage.setItem('matteo12sa_alignBackupSequence', 'false')`, `localStorage.setItem('matteo12sa_keepBackupSessions', 'false')`, `localStorage.setItem('matteo12sa_untrackedReload', 'false')`.
+- Rien d'autre ne change : le filtre VOD, les pubs fixes, la pub à la pause, le son, l'alarme et la qualité en arrière-plan sont identiques à la 38.0.9.
+- **Validation :**
+  - 87 tests Node et 101 tests en navigateur. Dans le faux Twitch :
+    - un flux de secours numéroté 10 plus bas arrive au lecteur avec la numérotation du direct, à chaque relevé ;
+    - quand tous les flux de secours ont des pubs, le script ne demande aucun nouveau jeton et ne recharge pas pendant la pub ;
+    - une playlist non suivie avec pub entraîne un rechargement, une VOD et le mini-lecteur aucun.
+
+    La 38.0.9 échoue à ces trois étapes.
+  - Sur le vrai Twitch, la batterie complète a été lancée deux fois : avant les relectures, puis sur la version finale. Chaque fois, 33 tests sur 33 réussis : pubs, tous les flux avec pub, qualité en arrière-plan, pause, son, navigation, réseau, démarrage tardif, TwitchNoSub, VOD, alarmes et deux onglets.
+    - Quand tous les flux de secours ont des pubs, les jetons ne sont demandés qu'une fois au début de la pub. Le lecteur n'est pas rechargé pendant la pub, seulement à la fin. Avec la 38.0.9, il était rechargé deux fois.
+    - Aucun rechargement pour un flux non suivi en usage normal, et aucune erreur du script.
+- **Relectures :**
+  - `/code-review` : la limite des rechargements pour un flux non suivi était gardée dans le moteur de Twitch, que Twitch recrée à chaque rechargement, donc une boucle restait possible. Elle est maintenant gardée par la page. Deux autres points sont corrigés aussi : la renumérotation est refaite après un rechargement du lecteur, et les petites parties d'un morceau retiré partent avec lui.
+  - `/simplify` (4 relecteurs) : l'heure « pub depuis » d'une session est remise à zéro à la fin de la pub. Sinon, à la pub suivante, toutes les sessions gardées étaient jetées d'un coup. Autres retouches :
+    - juste après un rechargement, le flux actif est gardé avec un seul relevé ;
+    - le type et la playlist du dernier recours restent ensemble ;
+    - l'état « tous les flux ont des pubs » n'est écrit que derrière la garde des recherches périmées.
+- **Non couvert :** sur les chaînes essayées, Twitch numérotait ses flux de secours comme le direct : la renumérotation n'a rien eu à corriger. Elle est vérifiée dans le faux Twitch, au format de Twitch. Le décalage a été constaté sur de vrais journaux par Helli24.
+
 ## 38.0.9 — 30 novembre 2026
 
 - **Alarme « pub ratée » dans la console :** si une mise à jour de Twitch fait passer une pub que le script ne bloque pas, la console l'écrit en orange : « Une pub semble passer sans être bloquée : copie ces lignes pour la signaler ». Les lignes suivantes donnent l'indice, la page, la version du script, si une coupure était en cours, les vidéos de la page et les demandes de pub parties récemment. Seuls le serveur, le chemin, le placement et le format de ces demandes sont écrits, sans rien qui identifie la personne.

@@ -49,11 +49,18 @@ const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '
 //      player input only when nothing else has the focus;
 //  13. 38.0.9: missed-ad alarm, playlist side: segments that are not live in a live playlist with no known ad marker are
 //      sent to the page (message MissedAdAlarm, then a window event) for the alarm's report (approach of Helli24/
-//      TwitchAdSolutions); nothing is blocked by it. The version is exposed for that report.
+//      TwitchAdSolutions); nothing is blocked by it. The version is exposed for that report;
+//  14. 38.1.0: backup streams (approach of Helli24/TwitchAdSolutions v68.8.0 to v68.14.0, also in xBandaku 68.5.45):
+//      a committed backup playlist is renumbered onto the live numbering, matched by PROGRAM-DATE-TIME, once per
+//      backup session and break (AlignBackupSequence); an ad-laden backup session is kept for up to 60 s of ads instead
+//      of a new token on every poll, the last resort stays on the active type, and while every type carries ads no
+//      early reload and no loading-circle reload is made (KeepBackupSessions); a live media playlist no master
+//      registered gets an 'untracked-ads' reload when it carries ads, at most one per 30 s and two per 10 minutes,
+//      VOD playlists and the mini player's variants left alone (UntrackedReload). Each can be switched off.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        'bd51febdccb17b70c6b857ef7db509eb234a8f5eeb037f4f98e16944991e5f4f');
+        '123cedb3d50305711d5cd65b6b198c43f1eb501d10851e93d76701fe6e18ff8e');
     // No direct console call is left in the engine: everything is tagged.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     assert.ok(body.includes('${vaftLog.toString()}'));
@@ -368,9 +375,11 @@ test('dead player: error screen or empty video after our reload gets an error-re
 test('reload handling: error-recovery replaces a paused player, post-reload backup probe, crash and monitor limits', () => {
     // A player stopped by an error looks paused: only 'error-recovery' goes past that check.
     assert.ok(legacySource.includes("if (wasPaused && !(isReload && reloadKind === 'error-recovery')) {"));
-    assert.ok(legacySource.includes("if (isReload && reloadKind !== 'worker-recovery' && reloadKind !== 'error-recovery') {"));
-    assert.match(legacySource, /const hardReload = \(reloadKind === 'early' \|\| reloadKind === 'worker-recovery' \|\| reloadKind === 'error-recovery'\) && !iosSoftReload;/);
-    assert.match(legacySource, /const refreshToken = reloadKind === 'early' \|\| reloadKind === 'worker-recovery' \|\| reloadKind === 'error-recovery';/);
+    // Recovery reloads (38.1.0: 'untracked-ads' too) skip the "player is healthy" check and get a new instance and token.
+    assert.ok(legacySource.includes("const isRecoveryReload = reloadKind === 'worker-recovery' || reloadKind === 'error-recovery' || reloadKind === 'untracked-ads';"));
+    assert.ok(legacySource.includes('if (isReload && !isRecoveryReload) {'));
+    assert.match(legacySource, /const hardReload = \(reloadKind === 'early' \|\| isRecoveryReload\) && !iosSoftReload;/);
+    assert.match(legacySource, /const refreshToken = reloadKind === 'early' \|\| isRecoveryReload;/);
     assert.match(legacySource, /playerBufferState\.lastReloadAt = Date\.now\(\);\n\s*playerBufferState\.lastReloadPath = location\.pathname;/);
     assert.equal(legacySource.split('checkDeadPlayer(playerAndState.player,').length, 2);
 
@@ -594,4 +603,129 @@ test('missed-ad alarm: segments that are not live, with no known ad marker, are 
     clock.now += 31000; report(unmarked, info); assert.equal(posted.length, 2);
     // The page side: the engine forwards the clue as a window event for the alarm (checked at work in live-engine.cjs).
     assert.ok(legacySource.includes("window.dispatchEvent(new CustomEvent('matteo12sa-missed-ad', { detail: String(e.data.clue) }));"));
+});
+
+// 38.1.0: a backup numbered below the live stream looks already played to the player (10 to 30 s frozen at ad start).
+// The whole break, with the real worker, is in live-engine.cjs.
+test('backup sequence alignment: the backup is renumbered onto the live numbering by its dates', () => {
+    const pieces = ['getBackupSequenceOffset', 'shiftMediaSequence'].map(grab);
+    assert.ok(pieces.every(Boolean), 'engine functions not found');
+    const context = vm.createContext({});
+    vm.runInContext(pieces.join('\n'), context);
+    const offsetOf = (live, backup) => vm.runInContext('getBackupSequenceOffset', context)(live, backup).offset;
+    const shift = (text, offset) => vm.runInContext('shiftMediaSequence', context)(text, offset);
+    // Segment n of the live stream starts at T(n); 2 s segments, as on Twitch.
+    const T = n => new Date(Date.UTC(2026, 11, 1, 12, 0, 0) + n * 2000).toISOString();
+    const playlist = (seq, fromSegment, count, extra = []) => ['#EXTM3U', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + seq,
+        '#EXT-X-TWITCH-LIVE-SEQUENCE:' + seq, ...extra,
+        ...Array.from({ length: count }, (_, k) => ['#EXT-X-PROGRAM-DATE-TIME:' + T(fromSegment + k), '#EXTINF:2.000,live', 'https://cdn.example/s' + (seq + k) + '.ts']).flat()].join('\n');
+
+    // Live 1000..1003; the backup, read a moment later, has the moments 1001..1004 under the numbers 990..993.
+    const live = playlist(1000, 1000, 4);
+    const backup = playlist(990, 1001, 4);
+    assert.equal(offsetOf(live, backup), 11);
+    const aligned = shift(backup, 11);
+    assert.match(aligned, /#EXT-X-MEDIA-SEQUENCE:1001\n/);
+    assert.match(aligned, /#EXT-X-TWITCH-LIVE-SEQUENCE:1001\n/);
+    assert.equal(aligned.split('\n').filter(l => l.startsWith('https://')).length, 4, 'no segment dropped');
+    // Same numbering: nothing to do, the text is returned as it is; a backup numbered above is moved down.
+    assert.equal(offsetOf(live, playlist(1001, 1001, 4)), 0);
+    assert.equal(shift(backup, 0), backup);
+    assert.equal(offsetOf(live, playlist(1050, 1001, 4)), -49);
+    // Without dates there is no way to match the moments: no change.
+    assert.equal(offsetOf(live.replace(/#EXT-X-PROGRAM-DATE-TIME:.*\n/g, ''), backup), 0);
+    assert.equal(shift('#EXTM3U\n#EXTINF:2.000,live\nhttps://cdn.example/x.ts', 5), '#EXTM3U\n#EXTINF:2.000,live\nhttps://cdn.example/x.ts');
+
+    // A number below 0 is impossible: the oldest segments go, the newest stays, the discontinuity count follows.
+    const low = playlist(2, 1, 4).replace('#EXTINF:2.000,live\nhttps://cdn.example/s3.ts', '#EXT-X-DISCONTINUITY\n#EXTINF:2.000,live\nhttps://cdn.example/s3.ts');
+    const dropped = shift(low, -5);
+    assert.match(dropped, /#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n/);
+    assert.deepEqual(dropped.split('\n').filter(l => l.startsWith('https://')), ['https://cdn.example/s5.ts']);
+    assert.equal(dropped.split('#EXTINF').length - 1, 1);
+    assert.equal(dropped.split('#EXT-X-PROGRAM-DATE-TIME').length - 1, 1);
+    // Low-latency parts of a dropped segment go with it.
+    const withParts = playlist(2, 1, 2).replace('#EXTINF:2.000,live\nhttps://cdn.example/s2.ts', '#EXT-X-PART:DURATION=1.000,URI="https://cdn.example/s2.part1.ts"\n#EXTINF:2.000,live\nhttps://cdn.example/s2.ts');
+    assert.doesNotMatch(shift(withParts, -3), /s2\.part1/);
+
+    // Wiring: measured once per backup session and break, applied to every poll, reset at break end, switchable off.
+    // Measured again for a new backup session or a player reload (new live session).
+    assert.ok(legacySource.includes("const sessionKey = backupPlayerType + '@' + (streamInfo.BackupSessionStartedAt[backupPlayerType] || 0) + '@' + (streamInfo.LastPlayerReload || 0);"));
+    assert.ok(legacySource.includes('backupM3u8 = shiftMediaSequence(backupM3u8, streamInfo.BackupSequenceOffset);'));
+    const breakEnd = legacySource.match(/streamInfo\.IsShowingAd = false;\n[\s\S]*?\/\/ CSAI-only ad break/)?.[0] || '';
+    assert.match(breakEnd, /streamInfo\.BackupSequenceKey = null;/);
+    assert.ok(legacySource.includes("if (localStorage.getItem('matteo12sa_alignBackupSequence') === 'false') {"));
+});
+
+// 38.1.0: kept backup sessions and no useless reload while every backup carries ads. At work in live-engine.cjs.
+test('backup sessions: an ad-laden session is kept for 60 s of ads, no reload while every type carries ads', () => {
+    // The kept session leaves the probe loop of its type before the cache is emptied (no new token on this poll).
+    assert.match(legacySource, /if \(KeepBackupSessions && Date\.now\(\) - streamInfo\.BackupSessionAdSince\[playerType\] < BackupSessionMaxAdAgeMs\) \{\n\s*break;\n\s*\}\n\s*\}\n\s*\}\n\s*\} else \{/);
+    // A new token is a new session: its ad clock starts again; so does every session's at break end.
+    assert.match(legacySource, /streamInfo\.BackupSessionStartedAt\[playerType\] = Date\.now\(\);[^\n]*\n\s*delete streamInfo\.BackupSessionAdSince\[playerType\];/);
+    // The last resort prefers the active type (type and playlist kept together); right after a reload, an unchecked
+    // ad-laden playlist of another type never replaces an active backup, the active type itself is kept with one probe.
+    assert.ok(legacySource.includes('const resort = !backupM3u8 && (activeResort || lastResort);'));
+    assert.ok(legacySource.includes('if ((isFullyCachedPlayerType || isDoingMinimalRequests) && (!streamInfo.ActiveBackupPlayerType || !backupHasAds || playerType === streamInfo.ActiveBackupPlayerType)) {'));
+    // The flag is written behind the stale-commit guard only.
+    assert.match(legacySource, /if \(backupM3u8 && streamInfo\.IsShowingAd\) \{\n(\s*\/\/.*\n)+\s*if \(resort\) \{\n\s*streamInfo\.AllBackupsAdLaden = true;/);
+    // No early reload and no loading-circle reload while every type carries ads.
+    assert.ok(legacySource.includes('if (earlyReloadDue && !streamInfo.AllBackupsAdLaden) {'));
+    assert.ok(legacySource.includes('playerBufferState.allBackupsAdLaden = e.data.allBackupsAdLaden === true;'));
+    assert.ok(legacySource.includes('playerBufferState.hasHadData && !playerBufferState.allBackupsAdLaden) {'));
+    const breakEnd = legacySource.match(/streamInfo\.IsShowingAd = false;\n[\s\S]*?\/\/ CSAI-only ad break/)?.[0] || '';
+    assert.match(breakEnd, /streamInfo\.AllBackupsAdLaden = false;/);
+    assert.match(breakEnd, /streamInfo\.BackupSessionAdSince = Object\.create\(null\);/);
+    assert.ok(legacySource.includes("if (localStorage.getItem('matteo12sa_keepBackupSessions') === 'false') {"));
+});
+
+// 38.1.0: a live playlist the engine does not track passes unfiltered; with ads, the player is reloaded (bounded).
+test('untracked playlists: ads get a reload, at most one per 30 s and two per 10 minutes; VOD and mini player left alone', () => {
+    const pieces = ['declareOptions', 'hasAdTags', 'planUntrackedAdReload'].map(grab);
+    assert.ok(pieces.every(Boolean), 'engine functions not found');
+    const context = vm.createContext({});
+    vm.runInContext(pieces.join('\n') + '\ndeclareOptions(globalThis);', context);
+    const plan = (url, text, now) => vm.runInContext('planUntrackedAdReload', context)(url, text, now);
+    const playlist = (ads, extra = '') => '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:5\n' + (ads ? '#EXT-X-DATERANGE:ID="a",CLASS="twitch-stitched-ad",START-DATE="x"\n' : '') +
+        '#EXTINF:2.000,' + (ads ? 'Amazon|1' : 'live') + '\nhttps://cdn.example/a.ts\n' + extra;
+    const url = 'https://video-weaver.example/v1/playlist/stray.m3u8';
+    const t = 10000000;
+    // Worker side: which playlists ask for a reload, and at most one request per 30 s.
+    assert.equal(plan(url, playlist(false), t), false, 'no ad: nothing');
+    assert.equal(plan(url, playlist(true, '#EXT-X-ENDLIST\n'), t), false, 'a VOD playlist: nothing');
+    assert.equal(plan(url, playlist(true).replace('#EXT-X-MEDIA-SEQUENCE', '#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MEDIA-SEQUENCE'), t), false);
+    vm.runInContext('PictureByPicturePlaylists.add("https://video-weaver.example/v1/playlist/pbyp.m3u8")', context);
+    assert.equal(plan('https://video-weaver.example/v1/playlist/pbyp.m3u8', playlist(true), t), false, 'the mini player: nothing');
+    assert.equal(plan(url, playlist(true), t), true);
+    assert.equal(plan(url, playlist(true), t + 10000), false, 'not twice within 30 s');
+    assert.equal(plan(url, playlist(true), t + 31000), true);
+    vm.runInContext('UntrackedReload = false', context);
+    assert.equal(plan(url, playlist(true), t + 100000), false, 'switched off');
+
+    // Page side: the real limits, which a new worker (fresh state after a hard reload) cannot reset.
+    const allowFn = grab('allowUntrackedReload');
+    assert.ok(allowFn, 'allowUntrackedReload not found');
+    const logs = [];
+    const page = vm.createContext({ untrackedReloadTimes: [], untrackedReloadWarnedAt: 0, vaftLog: (text, level) => logs.push(level + ': ' + text) });
+    vm.runInContext(allowFn, page);
+    const allow = now => vm.runInContext('allowUntrackedReload', page)(now);
+    assert.equal(allow(t), true);
+    assert.deepEqual(logs, ['warn: Pub dans un flux que le script ne suivait pas : rechargement du lecteur (1/2 en 10 min)']);
+    assert.equal(allow(t + 10000), false, 'not twice within 30 s, whichever worker asks');
+    assert.equal(allow(t + 31000), true);
+    assert.equal(allow(t + 62000), false, 'two reloads in 10 minutes, then a warning');
+    assert.match(logs.at(-1), /^warn: Une pub passe par un flux que le script ne suit pas, .*recharge l'onglet \(F5\)$/);
+    assert.equal(allow(t + 100000), false);
+    assert.equal(logs.length, 3, 'the warning is not repeated');
+    assert.equal(allow(t + 692000), true, 'ten minutes later, a reload again');
+
+    // Wiring: asked by processM3U8 for a playlist without stream info, checked by the page before the reload;
+    // mini-player masters remembered by the fetch hook.
+    assert.ok(legacySource.includes("postMessage({ key: 'ReloadPlayer', kind: 'untracked-ads' });"));
+    assert.ok(legacySource.includes("if (e.data.kind !== 'untracked-ads' || allowUntrackedReload(Date.now())) {"));
+    assert.ok(legacySource.includes("if (line.startsWith('https://')) PictureByPicturePlaylists.add(line.trimEnd());"));
+    assert.ok(legacySource.includes("if (localStorage.getItem('matteo12sa_untrackedReload') === 'false') {"));
+    // The three new functions travel into the worker with the others.
+    for (const name of ['getBackupSequenceOffset', 'shiftMediaSequence', 'planUntrackedAdReload']) {
+        assert.ok(legacySource.includes('${' + name + '.toString()}'), name + ' is serialized into the worker');
+    }
 });

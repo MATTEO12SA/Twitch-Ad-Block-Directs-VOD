@@ -1,6 +1,6 @@
 # Twitch Ad Block Directs & VOD
 
-**Par MATTEO12SA · Pour Violentmonkey · Version 38.0.9**
+**Par MATTEO12SA · Pour Violentmonkey · Version 38.1.0**
 
 Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtrer certains formats publicitaires vidéo avant et pendant les rediffusions.
 
@@ -11,7 +11,7 @@ Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtr
 1. Installer [Violentmonkey](https://violentmonkey.github.io/get-it/).
 2. Garder une seule version de VAFT active. Désactiver les anciens scripts TwitchAdSolutions et l'ancien complément **VOD VAST - test** s'il est encore installé.
 3. Cliquer sur **Installer ou mettre à jour le script**, puis confirmer dans Violentmonkey.
-4. Vérifier la version **38.0.9**, puis recharger Twitch.
+4. Vérifier la version **38.1.0**, puis recharger Twitch.
 
 Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'entrée existante **TwitchAD VAFT MATTEO12SA**, remplacer l'ancien code, enregistrer puis recharger Twitch. Le nom et le namespace restent identiques pour conserver cette entrée lors des mises à jour.
 
@@ -20,6 +20,7 @@ Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'e
 ## Ce qui est pris en charge
 
 - **Directs :** moteur vaft 68.5.7 du fork [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions), repris avec des corrections documentées dans le [journal des versions](.github/CHANGELOG.md) et le bandeau « Pub bloquée ». Il cherche d'abord un flux de secours en qualité source et garde le 360p en dernier recours.
+- **Flux de secours :** depuis la 38.1.0, le flux de secours est renuméroté sur le direct, pour éviter l'image figée au début d'une pub. Quand Twitch met des pubs sur tous les flux de secours, le script garde le même flux sans recharger le lecteur pendant la pub. Une pub dans un flux que le script ne suivait pas recharge le lecteur, deux fois au plus en 10 minutes. Chaque changement se désactive seul : voir le [journal des versions](.github/CHANGELOG.md).
 - **Onglet en arrière-plan :** Twitch baisse la qualité d'un direct dont l'onglet est caché (360p après environ une minute). Depuis la 38.0.6, le script l'en empêche : la qualité reste celle choisie. Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_backgroundQuality', 'false')` dans la console, puis recharger.
 - **Rediffusions et highlights :** filtrage ciblé des demandes VAST 3 de pré-roll et de mid-roll, sans bandeau supplémentaire. Depuis la 37.0.8, il s'applique aussi aux highlights et aux rediffusions lancées sur la page d'une chaîne.
 - **Pub qui rétrécit le stream :** depuis la 38.0.7, l'annonce que Twitch glisse dans la playlist pour réduire le stream dans un coin à côté d'une pub est retirée avant d'arriver au lecteur. Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_blockShrinkAds', 'false')` dans la console, puis recharger.
@@ -46,4 +47,4 @@ Pour [signaler un problème](https://github.com/MATTEO12SA/Twitch-Ad-Block-Direc
 
 ## Crédits
 
-Projet indépendant fondé sur [TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) et, depuis la 38.0.0, sur le moteur des directs de son fork [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) (licence MIT), avec un ajout pour les VOD. Certaines corrections reprennent l'approche du fork [Helli24/TwitchAdSolutions](https://github.com/Helli24/TwitchAdSolutions) (licence MIT), et le refus des pubs fixes celle de [scamorza/TwitchAdBlock](https://github.com/scamorza/TwitchAdBlock) et [0rpi/twitch-adblock-userscript](https://github.com/0rpi/twitch-adblock-userscript) (licence MIT) ; elles sont signalées dans le journal des versions. [Crédits d'origine](https://github.com/cleanlock/VideoAdBlockForTwitch#credits) · [Licence MIT](LICENSE).
+Projet indépendant fondé sur [TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) et, depuis la 38.0.0, sur le moteur des directs de son fork [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) (licence MIT), avec un ajout pour les VOD. Certaines corrections reprennent l'approche des forks [Helli24/TwitchAdSolutions](https://github.com/Helli24/TwitchAdSolutions) et [xBandaku/TwitchAdSolutions](https://github.com/xBandaku/TwitchAdSolutions) (licence MIT), et le refus des pubs fixes celle de [scamorza/TwitchAdBlock](https://github.com/scamorza/TwitchAdBlock) et [0rpi/twitch-adblock-userscript](https://github.com/0rpi/twitch-adblock-userscript) (licence MIT) ; elles sont signalées dans le journal des versions. [Crédits d'origine](https://github.com/cleanlock/VideoAdBlockForTwitch#credits) · [Licence MIT](LICENSE).

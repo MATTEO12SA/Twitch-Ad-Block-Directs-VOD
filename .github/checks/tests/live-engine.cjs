@@ -22,8 +22,10 @@ const EDGE = 'https://video-edge.fixture.abs.hls.ttvnw.net/v1/segment/';
 function fakeTwitch() {
     // served: last body per media playlist URL (the main one the player polls, and the backups the engine reads).
     // unmarked: ad segments in the live playlist without any known ad marker (a marker Twitch would have renamed).
-    const state = { mainAds: false, backupAds: false, maf: false, unmarked: false, seq: 1000, gql: [], served: {}, unknown: [] };
-    const now = () => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + state.seq * 2000).toISOString();
+    // backupBehind: the backup playlists number the same moments this much lower than the live one (38.1.0).
+    const state = { mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, seq: 1000, gql: [], served: {}, unknown: [] };
+    // Segment n of the stream starts at now(n): 2 s segments, the date the playlists give for each one.
+    const now = (k = 0) => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + (state.seq + k) * 2000).toISOString();
     const master = kind => ['#EXTM3U',
         '#EXT-X-TWITCH-INFO:NODE="fixture",SERVER-TIME="1795990000.000",USER-IP="0.0.0.0"',
         '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60 (source)",AUTOSELECT=YES,DEFAULT=YES',
@@ -32,9 +34,9 @@ function fakeTwitch() {
         '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p60",NAME="720p60",AUTOSELECT=YES,DEFAULT=YES',
         '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="720p60",FRAME-RATE=60.000',
         WEAVER + kind + '-720p60.m3u8', ''].join('\n');
-    const media = withAds => {
-        const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + state.seq,
-            '#EXT-X-TWITCH-LIVE-SEQUENCE:' + state.seq,
+    const media = (withAds, behind = 0) => {
+        const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + (state.seq - behind),
+            '#EXT-X-TWITCH-LIVE-SEQUENCE:' + (state.seq - behind),
             '#EXT-X-DATERANGE:ID="source-' + state.seq + '",CLASS="twitch-stream-source",START-DATE="' + now() + '",END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="live"'];
         if (withAds) {
             lines.push('#EXT-X-DATERANGE:ID="stitched-ad-' + state.seq + '",CLASS="twitch-stitched-ad",START-DATE="' + now() + '",DURATION=30.000,' +
@@ -48,12 +50,15 @@ function fakeTwitch() {
         }
         for (let k = 0; k < 4; k++) {
             const ad = withAds || (state.unmarked && k >= 2);
-            lines.push('#EXT-X-PROGRAM-DATE-TIME:' + now());
+            lines.push('#EXT-X-PROGRAM-DATE-TIME:' + now(k));
             lines.push(ad ? '#EXTINF:2.000,Amazon|fixture' : '#EXTINF:2.000,live');
             lines.push(EDGE + (ad ? 'ad-' : 'live-') + (state.seq + k) + '.ts');
         }
         return lines.join('\n') + '\n';
     };
+    // Media playlists the engine never registered (38.1.0): a stray live one and a VOD, both with an ad, and the
+    // variants of a mini-player (picture-by-picture) master.
+    const untrackedMedia = name => name === 'vod' ? media(true) + '#EXT-X-ENDLIST\n' : media(true);
     async function handle(route) {
         const request = route.request();
         const url = new URL(request.url());
@@ -61,13 +66,16 @@ function fakeTwitch() {
             route.fulfill({ status, contentType, body, headers: { 'Access-Control-Allow-Origin': '*' } });
         if (request.isNavigationRequest()) return reply('<!doctype html><title>Fake Twitch</title>', 'text/html');
         if (url.hostname === 'usher.ttvnw.net') {
+            if (url.searchParams.get('player_type') === 'picture-by-picture') return reply(master('pbyp'));
             const backup = (url.searchParams.get('token') || '').startsWith('backup-');
             return reply(master(backup ? 'backup' : 'main'));
         }
         if (url.href.startsWith(WEAVER)) {
+            const untracked = url.pathname.match(/\/(stray|vod|pbyp)-/)?.[1];
+            if (untracked) return reply(untrackedMedia(untracked));
             const backup = url.pathname.includes('/backup-');
             state.seq += 1;
-            const body = media(backup ? state.backupAds : state.mainAds);
+            const body = media(backup ? state.backupAds : state.mainAds, backup ? state.backupBehind : 0);
             state.served[url.href] = body;
             return reply(body);
         }
@@ -102,6 +110,14 @@ self.addEventListener('message', async (event) => {
         postMessage({ key: 'fixture-segments', out });
         return;
     }
+    if (event.data && event.data.key === 'fixture-fetch') {
+        try {
+            postMessage({ key: 'fixture-fetched', text: await (await fetch(event.data.url)).text() });
+        } catch (err) {
+            postMessage({ key: 'fixture-error', text: String(err && err.message || err) });
+        }
+        return;
+    }
     if (!event.data || event.data.key !== 'fixture-poll') return;
     try {
         if (!self.mediaUrl) {
@@ -117,6 +133,10 @@ self.addEventListener('message', async (event) => {
 
 const segments = text => text.split('\n').filter(l => l.startsWith('https://'));
 const allLive = text => segments(text).length > 0 && segments(text).every(s => s.includes('/live-'));
+const sequenceOf = text => Number(text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/)?.[1]);
+// The backup body the fake served for a playlist the player received (same segments).
+const servedBackupFor = (twitch, text) => Object.entries(twitch.state.served)
+    .find(([url, body]) => url.includes('/backup-') && segments(body).join() === segments(text).join())?.[1];
 
 // A page of the fake Twitch with the userscript, its fake player worker, and helpers to drive and read it.
 async function openFakeTwitch(browser, storage = {}) {
@@ -160,11 +180,13 @@ async function openFakeTwitch(browser, storage = {}) {
     const fake = {
         twitch, page, context, consoleLines, pageErrors,
         poll: () => ask({ key: 'fixture-poll' }, ['fixture-playlist', 'fixture-error']),
+        // A request of the player worker for any URL (38.1.0: playlists the engine never registered).
+        fetchText: url => ask({ key: 'fixture-fetch', url }, ['fixture-fetched', 'fixture-error']),
         // What the player gets for each segment: the server's answer, or the engine's blank video for an ad segment.
         download: async urls => (await ask({ key: 'fixture-segments', urls }, ['fixture-segments'])).out,
         // Messages the engine sent to the page, from the given index on (each phase looks at its own).
         messages: (from = 0) => page.evaluate(from => window.__fixture.messages.slice(from)
-            .filter(m => !String(m?.key).startsWith('fixture-')).map(m => ({ key: m.key, hasAds: m.hasAds })), from),
+            .filter(m => !String(m?.key).startsWith('fixture-')).map(m => ({ key: m.key, hasAds: m.hasAds, kind: m.kind, allBackupsAdLaden: m.allBackupsAdLaden })), from),
         messageCount: () => page.evaluate(() => window.__fixture.messages.length),
         pause: ms => page.waitForTimeout(ms),
         // Console lines arrive asynchronously: resolves true when one matches, false after the delay.
@@ -234,9 +256,32 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             await fake.expectLine(/^Fin de la pub/);
         });
 
-        await t.test('when every backup also has ads, the player gets a blank video for each ad segment', async () => {
+        await t.test('a backup numbered below the live stream is renumbered onto it, the same way on every poll', async () => {
+            await fake.pause(1600);
+            twitch.state.backupBehind = 10;
+            twitch.state.mainAds = true;
+            try {
+                for (let i = 0; i < 3; i++) {
+                    if (i) await fake.pause(300);
+                    const during = await fake.poll();
+                    assert.ok(allLive(during.text), 'still the clean backup:\n' + during.text);
+                    const served = servedBackupFor(twitch, during.text);
+                    assert.ok(served, 'the backup the player got was served by the fake');
+                    // The fake numbers the backup 10 lower for the same moments: the player gets the live numbering back.
+                    assert.equal(sequenceOf(during.text), sequenceOf(served) + 10, 'poll ' + (i + 1) + ':\n' + during.text);
+                    assert.match(during.text, new RegExp('#EXT-X-TWITCH-LIVE-SEQUENCE:' + (sequenceOf(served) + 10) + '\\n'));
+                }
+            } finally {
+                twitch.state.mainAds = false;
+                twitch.state.backupBehind = 0;
+                await fake.pollUntilBreakEnds();
+            }
+        });
+
+        await t.test('when every backup also has ads: blank video for each ad segment, sessions kept, no reload mid-break', async () => {
             // Past the 1.5 s that follow a player reload, when the engine only probes one backup type.
             await fake.pause(1600);
+            const from = await fake.messageCount();
             twitch.state.mainAds = true;
             twitch.state.backupAds = true;
             try {
@@ -253,6 +298,17 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 assert.ok(ads.every(s => s.type === 'video/mp4' && s.size > 0), 'every ad segment is replaced:\n' + JSON.stringify(ads));
                 assert.ok(got.filter(s => s.url.includes('/live-')).every(s => s.type === 'video/mp2t'), 'live segments still come from the server');
                 await fake.expectLine(/^Aucun flux de secours sans pub/);
+                // 38.1.0: the ad-laden sessions are kept, so the next polls ask for no new access token (each new
+                // one would start its own preroll), and no reload is asked while every type carries ads.
+                const tokensAfterFirstPolls = twitch.state.gql.length;
+                for (let i = 0; i < 3; i++) {
+                    await fake.pause(300);
+                    assert.ok(segments((await fake.poll()).text).length > 0);
+                }
+                assert.equal(twitch.state.gql.length, tokensAfterFirstPolls, 'no new token: ' + JSON.stringify(twitch.state.gql.slice(tokensAfterFirstPolls)));
+                const sent = await fake.messages(from);
+                assert.ok(!sent.some(m => m.key === 'ReloadPlayer'), 'no reload while every backup has ads: ' + JSON.stringify(sent.filter(m => m.key === 'ReloadPlayer')));
+                assert.ok(sent.some(m => m.key === 'UpdateAdBlockBanner' && m.allBackupsAdLaden === true), 'the page is told, so it skips its loading-circle reload');
             } finally {
                 // Back to a clean live stream, polled until the break is over, whatever happened above.
                 twitch.state.mainAds = false;
@@ -272,6 +328,26 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             } finally {
                 twitch.state.maf = false;
             }
+        });
+
+        await t.test('untracked playlists: one with ads gets one reload, a VOD and the mini player get none', async () => {
+            const from = await fake.messageCount();
+            // The mini player's master goes through as served; its variants are remembered.
+            const pbypMaster = await fake.fetchText('https://usher.ttvnw.net/api/channel/hls/' + CHANNEL + '.m3u8?player_type=picture-by-picture&token=pbyp&sig=fixture');
+            assert.equal(pbypMaster.key, 'fixture-fetched', pbypMaster.text);
+            assert.match(pbypMaster.text, /pbyp-chunked\.m3u8/);
+            for (const name of ['pbyp', 'vod']) {
+                const left = await fake.fetchText(WEAVER + name + '-chunked.m3u8');
+                assert.match(left.text, /twitch-stitched-ad/, name + ': passed as served');
+            }
+            assert.ok(!(await fake.messages(from)).some(m => m.key === 'ReloadPlayer'), 'no reload for the mini player or a VOD');
+            // A stray live playlist with an ad: the player is reloaded (the playlist itself is not changed).
+            const stray = await fake.fetchText(WEAVER + 'stray-chunked.m3u8');
+            assert.match(stray.text, /twitch-stitched-ad/);
+            await fake.expectLine(/^Pub dans un flux que le script ne suivait pas : rechargement du lecteur \(1\/2 en 10 min\)$/);
+            await fake.fetchText(WEAVER + 'stray-chunked.m3u8');
+            const reloads = (await fake.messages(from)).filter(m => m.key === 'ReloadPlayer');
+            assert.deepEqual(reloads.map(m => m.kind), ['untracked-ads'], 'one reload, not a second one within 30 s');
         });
 
         await t.test('no page error, no request outside the fake Twitch, and no missed-ad alarm so far', async () => {
@@ -322,6 +398,24 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 assert.equal(kept.key, 'fixture-playlist', kept.text);
                 assert.match(kept.text, /twitch-maf-ad/);
                 assert.equal(await optOut.waitForLine(/^Pub en incrustation empêchée/, 500), false);
+            } finally {
+                await optOut.context.close();
+            }
+        });
+
+        await t.test('opt-out: the backup renumbering and the untracked-playlist reload can be switched off', async () => {
+            const optOut = await openFakeTwitch(browser, { matteo12sa_alignBackupSequence: 'false', matteo12sa_untrackedReload: 'false' });
+            try {
+                await optOut.poll();
+                optOut.twitch.state.backupBehind = 10;
+                optOut.twitch.state.mainAds = true;
+                const during = await optOut.poll();
+                const served = servedBackupFor(optOut.twitch, during.text);
+                assert.ok(served, during.text);
+                assert.equal(sequenceOf(during.text), sequenceOf(served), 'numbered as served');
+                const from = await optOut.messageCount();
+                await optOut.fetchText(WEAVER + 'stray-chunked.m3u8');
+                assert.ok(!(await optOut.messages(from)).some(m => m.key === 'ReloadPlayer'), 'no untracked reload');
             } finally {
                 await optOut.context.close();
             }

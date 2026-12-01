@@ -1,6 +1,6 @@
 # Twitch Ad Block Directs & VOD
 
-**Par MATTEO12SA · Pour Violentmonkey · Version 38.1.0**
+**Par MATTEO12SA · Pour Violentmonkey · Version 38.1.1**
 
 Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtrer certains formats publicitaires vidéo avant et pendant les rediffusions.
 
@@ -11,7 +11,7 @@ Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtr
 1. Installer [Violentmonkey](https://violentmonkey.github.io/get-it/).
 2. Garder une seule version de VAFT active. Désactiver les anciens scripts TwitchAdSolutions et l'ancien complément **VOD VAST - test** s'il est encore installé.
 3. Cliquer sur **Installer ou mettre à jour le script**, puis confirmer dans Violentmonkey.
-4. Vérifier la version **38.1.0**, puis recharger Twitch.
+4. Vérifier la version **38.1.1**, puis recharger Twitch.
 
 Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'entrée existante **TwitchAD VAFT MATTEO12SA**, remplacer l'ancien code, enregistrer puis recharger Twitch. Le nom et le namespace restent identiques pour conserver cette entrée lors des mises à jour.
 
@@ -20,8 +20,9 @@ Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'e
 ## Ce qui est pris en charge
 
 - **Directs :** moteur vaft 68.5.7 du fork [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions), repris avec des corrections documentées dans le [journal des versions](.github/CHANGELOG.md) et le bandeau « Pub bloquée ». Il cherche d'abord un flux de secours en qualité source et garde le 360p en dernier recours.
-- **Flux de secours :** depuis la 38.1.0, le flux de secours est renuméroté sur le direct, pour éviter l'image figée au début d'une pub. Quand Twitch met des pubs sur tous les flux de secours, le script garde le même flux sans recharger le lecteur pendant la pub. Une pub dans un flux que le script ne suivait pas recharge le lecteur, deux fois au plus en 10 minutes. Chaque changement se désactive seul : voir le [journal des versions](.github/CHANGELOG.md).
+- **Flux de secours :** depuis la 38.1.0, le flux de secours est renuméroté sur le direct, pour éviter l'image figée au début d'une pub (depuis la 38.1.1, d'après le numéro que Twitch donne à chaque morceau du direct, plus juste que l'heure). Quand Twitch met des pubs sur tous les flux de secours, le script garde le même flux sans recharger le lecteur pendant la pub. Une pub dans un flux que le script ne suivait pas recharge le lecteur, deux fois au plus en 10 minutes. Chaque changement se désactive seul : voir le [journal des versions](.github/CHANGELOG.md).
 - **Onglet en arrière-plan :** Twitch baisse la qualité d'un direct dont l'onglet est caché (360p après environ une minute). Depuis la 38.0.6, le script l'en empêche : la qualité reste celle choisie. Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_backgroundQuality', 'false')` dans la console, puis recharger.
+- **Qualité « Auto » :** depuis la 38.1.1, elle reste « Auto » après une pub. Le lecteur repart alors comme à chaque chargement de page en « Auto » : 2 à 3 secondes en basse qualité, puis il remonte. Avant, le rechargement de fin de pub la fixait sur la qualité du moment (par exemple 720p60).
 - **Rediffusions et highlights :** filtrage ciblé des demandes VAST 3 de pré-roll et de mid-roll, sans bandeau supplémentaire. Depuis la 37.0.8, il s'applique aussi aux highlights et aux rediffusions lancées sur la page d'une chaîne.
 - **Pub qui rétrécit le stream :** depuis la 38.0.7, l'annonce que Twitch glisse dans la playlist pour réduire le stream dans un coin à côté d'une pub est retirée avant d'arriver au lecteur. Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_blockShrinkAds', 'false')` dans la console, puis recharger.
 - **Pubs fixes et pub à la pause :** depuis la 38.0.8, le gestionnaire de pubs de la page Twitch est réglé pour refuser les pubs fixes (dont celle qui s'affiche quand on met en pause un direct ou une VOD), avec l'interrupteur que Twitch utilise pour ses abonnés Turbo. Si ce refus ne prend plus, la demande de pub à la pause reçoit quand même une réponse « pas de pub ». Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_blockDisplayAds', 'false')` dans la console, puis recharger.

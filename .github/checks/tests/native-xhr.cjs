@@ -68,11 +68,12 @@ for (const [name, executablePath] of browsers) {
             const state = await page.evaluate(() => ({
                 engine: window.twitchAdSolutionsVersion,
                 simulate: typeof window.simulateAds,
+                // 38.1.1: upstream's unused window.reloadTwitchPlayer is gone.
                 reload: typeof window.reloadTwitchPlayer,
                 vodModule: window[Symbol.for('MATTEO12SA.vaft.vodVastTest')],
                 clientAdsModule: window[Symbol.for('MATTEO12SA.vaft.clientAds')]
             }));
-            assert.deepEqual(state, { engine: 93, simulate: 'function', reload: 'function', vodModule: true, clientAdsModule: true });
+            assert.deepEqual(state, { engine: 9999, simulate: 'function', reload: 'undefined', vodModule: true, clientAdsModule: true });
         });
 
         await t.test('captured shape returns native 200 XML without an external request', async () => {
@@ -284,14 +285,10 @@ for (const [name, executablePath] of browsers) {
                             body: xhr.responseText, responseUrl: xhr.responseURL });
                         xhr.send();
                     }), makeFixtureAdUrl());
-                    if (second === addonSource) {
-                        // The companion starts last and finds the guard: it adds nothing.
-                        assert.equal(result.sameWrapper, true);
-                    } else {
-                        // Since 38.0.0 the live engine adds its own ad-request counter around open, so the
-                        // wrapper changes; the integrated VOD module must still not stack on the companion.
-                        assert.equal(result.topIsVodWrapper, false);
-                    }
+                    // Whichever starts last finds the guard and adds nothing (38.0.0 to 38.1.0: the live engine
+                    // added its own ad-request counter around open on top; 38.1.1 removed it).
+                    assert.equal(result.sameWrapper, true);
+                    assert.equal(result.topIsVodWrapper, true);
                     assert.equal(result.status, 200);
                     assert.equal(result.body, '<VAST version="3.0"></VAST>');
                     assert.match(result.responseUrl, /^data:/);

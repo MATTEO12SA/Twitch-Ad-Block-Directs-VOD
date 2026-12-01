@@ -1,5 +1,29 @@
 # Journal des versions
 
+## 38.1.1 — 1er décembre 2026
+
+Version de stabilisation : des corrections, aucune nouvelle fonction, et le retrait de tout le code qui ne servait jamais (le script passe de 4008 à 3869 lignes).
+
+- **Flux de secours renuméroté plus juste :**
+  - Le problème : la 38.1.0 calait le flux de secours sur le direct d'après l'heure de chaque morceau de vidéo. Or, après une pub, Twitch date le même morceau jusqu'à 1,6 seconde autrement selon le flux (mesures de [Purple Adblock](https://github.com/arthurbolsoni/Purple-adblock)). Le flux de secours pouvait alors recevoir un numéro de trop, et le lecteur reprenait le même morceau de 2 secondes : un petit saut, le son en avance sur l'image.
+  - La correction : le script se sert du numéro que Twitch donne à chaque morceau du direct, le même sur tous les flux. L'heure ne sert plus que si ce numéro manque ou n'est pas fiable (playlist qui commence par des pubs).
+- **Qualité « Auto » gardée après une pub :**
+  - Le problème : le rechargement du lecteur à la fin d'une pub enregistrait la qualité du moment comme si tu l'avais choisie. Essai réel : « Auto » devenait « 720p60 » fixe.
+  - La correction : en « Auto », le script n'enregistre plus rien. Le nouveau lecteur repart alors comme à chaque chargement de page en « Auto » : 2 à 3 secondes en basse qualité, puis il remonte. Une qualité choisie à la main reste gardée, comme avant.
+  - Essayé aussi : démarrer le nouveau lecteur à la qualité du moment, puis le remettre sur « Auto ». Ça coupait l'image et le son 0,3 seconde (1 seconde onglet caché), donc ce n'est pas gardé.
+  - Corrigé au passage : le script garde une copie de tes réglages du lecteur (qualité, son, volume) pour les remettre après un rechargement. Cette copie oubliait qu'un réglage avait été effacé, et pouvait le remettre au rechargement suivant.
+- **Petites préventions :**
+  - deux copies de vaft (par exemple ce script et celui de ryanbr) ne tournent plus en même temps : celle qui arrive en second se met en veille ;
+  - les cadres d'autres sites dans une page Twitch ne lancent plus le moteur pour rien ;
+  - le relais des réponses vers le lecteur ne plante plus sur une réponse sans contenu (statuts 204, 304…) ;
+  - le délai de 5 secondes des demandes de jeton couvre aussi la réception de la réponse ;
+  - une demande dont le contenu n'est pas lisible part telle quelle au lieu de provoquer une erreur ;
+  - le script ne garde en mémoire qu'une copie du moteur vidéo de Twitch, au lieu d'une par rechargement du lecteur ;
+  - la vidéo du lecteur est cherchée d'abord dans le lecteur, pas ailleurs sur la page ;
+  - après un changement de chaîne, la garde contre les rechargements au démarrage repart de zéro ;
+  - deux messages d'erreur sont en français.
+- **Code mort retiré :** les chemins du moteur d'origine qui ne s'exécutaient jamais avec les réglages du script (le chemin « CSAI » et sa sortie de secours, des réglages jamais activés, les compteurs de demandes de pub et leur crochet XHR, deux commandes de console inutilisées), avec les commentaires et les lignes de console qui en parlaient. Les réglages `twitchAdSolutions_backupSwapFirst` et `twitchAdSolutions_softReloadNoStrip` n'existent plus : ils ne changeaient rien d'utile.
+
 ## 38.1.0 — 1er décembre 2026
 
 Trois corrections du flux de secours, présentes chez [Helli24/TwitchAdSolutions](https://github.com/Helli24/TwitchAdSolutions) et [xBandaku/TwitchAdSolutions](https://github.com/xBandaku/TwitchAdSolutions) (licence MIT), reprises après une comparaison complète des trois scripts.

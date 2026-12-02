@@ -430,6 +430,8 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             try {
                 await fake.autoPoll(0);
                 await drive(fake, { stalled: true, readyState: 2 });
+                // Without the error, nothing replaces this player within 9 s (checked 2 Dec 2026): the guard rests on
+                // the worker-error path alone, not on the page's stall watch.
                 await fake.throwInWorker();
                 await until(fake, 'the dead player is replaced', p => p.setSrc.length > 0, 9000);
             } finally { await fake.close(); }

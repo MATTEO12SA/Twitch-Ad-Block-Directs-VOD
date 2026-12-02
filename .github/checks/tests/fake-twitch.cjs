@@ -10,6 +10,8 @@ const CHANNEL = 'fixture_channel';
 const WEAVER = 'https://video-weaver.fixture.hls.ttvnw.net/v1/playlist/';
 const EDGE = 'https://video-edge.fixture.abs.hls.ttvnw.net/v1/segment/';
 const USHER = 'https://usher.ttvnw.net/api/channel/hls/' + CHANNEL + '.m3u8?allow_source=true&token=main&sig=fixture';
+// Twitch's newer API (/api/v2/), whose master carries its session fields as #EXT-X-SESSION-DATA lines.
+const USHER_V2 = USHER.replace('/api/channel/', '/api/v2/channel/');
 
 function fakeTwitch() {
     // mainAds / backupAds: the live (page) playlist / every backup playlist carries a stitched ad.
@@ -23,14 +25,13 @@ function fakeTwitch() {
     //   backupUsher / backupMedia = status for the backups' master / media playlists.
     // backupDelayMs: the backups' media playlists answer this late (a slow CDN, for races between polls).
     // nextMainBody: the next live media playlist is answered with this body instead (a broken answer, once).
-    // masterFormat: how the master carries Twitch's session fields. 'twitch-info' (one #EXT-X-TWITCH-INFO line, what an
-    //   anonymous web session still got on 2 Dec 2026) or 'session-data' (one #EXT-X-SESSION-DATA line per field, which
-    //   ryanbr captured on 1 Dec 2026: Twitch serves both).
     // gql / gqlAuth: player type and Authorization header of each access-token request, in order.
+    // usher: each master request, in order ({ v2, backup, serverTime }). serverTime: the SERVER-TIME of the last master
+    //   served, which moves on one second per master, as Twitch's clock does between two requests.
     const state = {
         mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, backupSkewMs: 0, mainAdsFrom: 0,
         adsFirst: false, fmp4: false, enhanced: false, fail: { gql: {}, backupUsher: 0, backupMedia: 0 }, backupDelayMs: 0, nextMainBody: null,
-        masterFormat: 'twitch-info', seq: 1000, gql: [], gqlAuth: [], served: {}, unknown: []
+        seq: 1000, gql: [], gqlAuth: [], usher: [], serverTime: '1795990000.000', served: {}, unknown: []
     };
     // Moment n of the stream starts at date(n): 2 s segments.
     const date = n => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + n * 2000).toISOString();
@@ -38,14 +39,20 @@ function fakeTwitch() {
         '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="' + name + '",NAME="' + name + '",AUTOSELECT=YES,DEFAULT=YES',
         '#EXT-X-STREAM-INF:BANDWIDTH=' + bandwidth + ',RESOLUTION=' + resolution + ',CODECS="' + codecs + '",VIDEO="' + name + '",FRAME-RATE=60.000',
         WEAVER + kind + '-' + name + '.m3u8'];
-    const sessionFields = [['NODE', 'video-edge-fixture'], ['SERVER-TIME', '1795990000.000'], ['USER-IP', '0.0.0.0'], ['CLUSTER', 'fixture']];
-    const master = kind => ['#EXTM3U',
-        ...(state.masterFormat === 'session-data'
-            ? sessionFields.map(([id, value]) => '#EXT-X-SESSION-DATA:DATA-ID="' + id + '",VALUE="' + value + '"')
-            : ['#EXT-X-TWITCH-INFO:' + sessionFields.map(([id, value]) => id + '="' + value + '"').join(',')]),
-        ...(state.enhanced ? variant(kind, '1440p60', '2560x1440', 'hev1.1.6.L150.B0,mp4a.40.2', 9000000) : []),
-        ...variant(kind, 'chunked', '1920x1080', 'avc1.64002A,mp4a.40.2', 6000000),
-        ...variant(kind, '720p60', '1280x720', 'avc1.4D401F,mp4a.40.2', 3000000), ''].join('\n');
+    // Twitch's session fields, in the form the address asks: the older one (one #EXT-X-TWITCH-INFO line, what an
+    // anonymous request to /api/channel/hls/ still got on 2 Dec 2026) or the newer one of /api/v2/channel/hls/ (one
+    // #EXT-X-SESSION-DATA line per field, captured by ryanbr on 1 Dec 2026). The engine picks its reader from the
+    // address too (V2API), the way ryanbr's does.
+    const master = (kind, v2) => {
+        state.serverTime = (Number(state.serverTime) + 1).toFixed(3);
+        const fields = [['NODE', 'video-edge-fixture'], ['SERVER-TIME', state.serverTime], ['USER-IP', '0.0.0.0'], ['CLUSTER', 'fixture']];
+        return ['#EXTM3U',
+            ...(v2 ? fields.map(([id, value]) => '#EXT-X-SESSION-DATA:DATA-ID="' + id + '",VALUE="' + value + '"')
+                : ['#EXT-X-TWITCH-INFO:' + fields.map(([id, value]) => id + '="' + value + '"').join(',')]),
+            ...(state.enhanced ? variant(kind, '1440p60', '2560x1440', 'hev1.1.6.L150.B0,mp4a.40.2', 9000000) : []),
+            ...variant(kind, 'chunked', '1920x1080', 'avc1.64002A,mp4a.40.2', 6000000),
+            ...variant(kind, '720p60', '1280x720', 'avc1.4D401F,mp4a.40.2', 3000000), ''].join('\n');
+    };
     const media = ({ ads = false, behind = 0, skewMs = 0, adsFrom = 0, adsFirst = false } = {}) => {
         const count = 4;
         const adSegment = k => ads && (adsFirst ? k < 2 : k >= adsFrom) || (state.unmarked && !ads && k >= 2);
@@ -95,10 +102,15 @@ function fakeTwitch() {
             route.fulfill({ status, contentType, body, headers: { 'Access-Control-Allow-Origin': '*' } }).catch(() => {});
         if (request.isNavigationRequest()) return reply(handle.page || '<!doctype html><title>Fake Twitch</title>', 'text/html');
         if (url.hostname === 'usher.ttvnw.net') {
-            if (url.searchParams.get('player_type') === 'picture-by-picture') return reply(master('pbyp'));
+            const v2 = url.pathname.startsWith('/api/v2/');
+            if (url.searchParams.get('player_type') === 'picture-by-picture') return reply(master('pbyp', v2));
             const backup = (url.searchParams.get('token') || '').startsWith('backup-');
+            const asked = { v2, backup };
+            state.usher.push(asked);
             if (backup && state.fail.backupUsher) return reply('', 'text/plain', state.fail.backupUsher);
-            return reply(master(backup ? 'backup' : 'main'));
+            const body = master(backup ? 'backup' : 'main', v2);
+            asked.serverTime = state.serverTime;
+            return reply(body);
         }
         if (url.href.startsWith(WEAVER)) {
             const untracked = url.pathname.match(/\/(stray|vod|pbyp)-/)?.[1];
@@ -137,7 +149,7 @@ function fakeTwitch() {
 const fakeWorkerCode = `
 const master = async () => {
     if (!self.mediaUrl) {
-        const text = await (await fetch(${JSON.stringify(USHER)})).text();
+        const text = await (await fetch(self.usherUrl || ${JSON.stringify(USHER)})).text();
         self.mediaUrl = text.split('\\n').find(line => line.startsWith('https://') && line.includes(self.variant || '-chunked.'));
     }
     return self.mediaUrl;
@@ -182,6 +194,7 @@ self.addEventListener('message', async (event) => {
     } else if (data.key === 'fixture-use') {
         // The variant the player plays (e.g. the HEVC one of an enhanced channel), read from the master on the next poll.
         self.variant = data.variant;
+        if (data.usher) self.usherUrl = data.usher;
         self.mediaUrl = null;
         postMessage({ key: 'fixture-used' });
     } else if (data.key === 'fixture-throw') {
@@ -255,6 +268,8 @@ async function openFakeTwitch(browser, script, { storage = {}, before = [], page
         poll: (ms) => ask({ key: 'fixture-poll' }, ['fixture-playlist', 'fixture-error'], ms),
         pollMany: count => ask({ key: 'fixture-poll-many', count }, ['fixture-polled']),
         useVariant: variant => ask({ key: 'fixture-use', variant }, ['fixture-used']),
+        // The master address the player asks from the next poll on (USHER_V2: Twitch's newer API).
+        useMaster: usher => ask({ key: 'fixture-use', usher }, ['fixture-used']),
         autoPoll: ms => page.evaluate(ms => window.__fixture.worker.postMessage({ key: 'fixture-autopoll', ms }), ms),
         // Twitch's WASM player throwing inside its worker: the page gets an error event, the worker keeps running.
         throwInWorker: () => page.evaluate(() => window.__fixture.worker.postMessage({ key: 'fixture-throw' })),
@@ -296,4 +311,4 @@ async function openFakeTwitch(browser, script, { storage = {}, before = [], page
     return fake;
 }
 
-module.exports = { CHANNEL, WEAVER, USHER, fakeWorkerCode, openFakeTwitch, segments, prefetches, allLive, sequenceOf, servedBackupFor };
+module.exports = { CHANNEL, WEAVER, USHER, USHER_V2, fakeWorkerCode, openFakeTwitch, segments, prefetches, allLive, sequenceOf, servedBackupFor };

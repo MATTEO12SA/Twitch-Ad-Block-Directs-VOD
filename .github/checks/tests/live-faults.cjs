@@ -7,7 +7,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { source: script, loadChromium, testBrowsers } = require('./helpers.cjs');
-const { USHER, openFakeTwitch, segments, prefetches, allLive, sequenceOf, servedBackupFor } = require('./fake-twitch.cjs');
+const { USHER, USHER_V2, openFakeTwitch, segments, prefetches, allLive, sequenceOf, servedBackupFor } = require('./fake-twitch.cjs');
 const chromium = loadChromium();
 
 // Every ad segment of a playlist the player received gets the engine's blank video, every live one the server's. The
@@ -180,24 +180,40 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             } finally { await fake.close(); }
         });
 
-        await t.test('Twitch\'s newer master format (#EXT-X-SESSION-DATA): the stream is followed, its ads blocked, the break end seen', async () => {
-            // Twitch serves both forms (ryanbr captured this one on 1 Dec 2026; an anonymous session still got the older
-            // one on 2 Dec): a master the engine cannot read leaves every ad unfiltered.
-            const fake = await openFakeTwitch(browser, script);
-            try {
-                fake.twitch.state.masterFormat = 'session-data';
-                const master = await fake.fetchText(USHER);
-                assert.match(master.text, /#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE="/, 'the master reaches the player in its own format');
-                assert.doesNotMatch(master.text, /#EXT-X-TWITCH-INFO/);
-                assert.equal((await fake.poll()).key, 'fixture-playlist');
-                fake.twitch.state.mainAds = true;
-                const during = await timedPoll(fake, 6000);
-                assert.ok(allLive(during.text), 'a clean backup reaches the player:\n' + during.text);
-                await noAdReachesThePlayer(fake, during.text, 'newer master format');
-                fake.twitch.state.mainAds = false;
-                assert.notEqual(await fake.pollUntilBreakEnds(), null, 'the end of the break is seen');
-            } finally { await fake.close(); }
-        });
+        // Twitch's two master addresses, each with its own form of the session fields: /api/channel/hls/ with one
+        // #EXT-X-TWITCH-INFO line (an anonymous request still got it on 2 Dec 2026) and /api/v2/channel/hls/ with one
+        // #EXT-X-SESSION-DATA line per field (captured by ryanbr on 1 Dec 2026). The engine reads the server time in the
+        // form the address gives, puts Twitch's current one on the master it answers from its cache, and asks the backup
+        // masters on the same API.
+        for (const [form, usher, v2, serverTimeOf] of [
+            ['#EXT-X-TWITCH-INFO', USHER, false, text => text.match(/SERVER-TIME="([0-9.]+)"/)?.[1]],
+            ['#EXT-X-SESSION-DATA', USHER_V2, true, text => text.match(/#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE="([^"]+)"/)?.[1]]
+        ]) {
+            await t.test(`master from ${new URL(usher).pathname.replace(/channel\/.*/, '')} (${form}): Twitch's current server time, backups on the same API, ads blocked, break end seen`, async () => {
+                const fake = await openFakeTwitch(browser, script);
+                try {
+                    const { state } = fake.twitch;
+                    await fake.useMaster(usher);
+                    // The second request is answered from the engine's cache: the clock must still be Twitch's current one.
+                    for (const which of ['first', 'second']) {
+                        const master = await fake.fetchText(usher);
+                        assert.equal(master.key, 'fixture-fetched', master.text);
+                        assert.ok(master.text.includes(form + ':'), which + ' master in its own form:\n' + master.text);
+                        assert.equal(serverTimeOf(master.text), state.usher.filter(u => !u.backup).at(-1).serverTime, which + ' master: server time');
+                    }
+                    assert.equal((await fake.poll()).key, 'fixture-playlist');
+                    const from = state.usher.length;
+                    state.mainAds = true;
+                    const during = await timedPoll(fake, 6000);
+                    assert.ok(allLive(during.text), 'a clean backup reaches the player:\n' + during.text);
+                    await noAdReachesThePlayer(fake, during.text, form);
+                    const backups = state.usher.slice(from).filter(u => u.backup);
+                    assert.ok(backups.length > 0 && backups.every(u => u.v2 === v2), 'backup masters on the same API: ' + JSON.stringify(backups));
+                    state.mainAds = false;
+                    assert.notEqual(await fake.pollUntilBreakEnds(), null, 'the end of the break is seen');
+                } finally { await fake.close(); }
+            });
+        }
 
         await t.test('a broken answer (empty playlist) goes to the player as it is, and the next poll works', async () => {
             const fake = await open();

@@ -180,19 +180,25 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             } finally { await fake.close(); }
         });
 
-        // Twitch's two master addresses, each with its own form of the session fields: /api/channel/hls/ with one
-        // #EXT-X-TWITCH-INFO line (an anonymous request still got it on 2 Dec 2026) and /api/v2/channel/hls/ with one
-        // #EXT-X-SESSION-DATA line per field (captured by ryanbr on 1 Dec 2026). The engine reads the server time in the
-        // form the address gives, puts Twitch's current one on the master it answers from its cache, and asks the backup
-        // masters on the same API.
-        for (const [form, usher, v2, serverTimeOf] of [
-            ['#EXT-X-TWITCH-INFO', USHER, false, text => text.match(/SERVER-TIME="([0-9.]+)"/)?.[1]],
-            ['#EXT-X-SESSION-DATA', USHER_V2, true, text => text.match(/#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE="([^"]+)"/)?.[1]]
+        // Twitch's master addresses and the two forms of its session fields: one #EXT-X-TWITCH-INFO line (what an
+        // anonymous request to /api/channel/hls/ got on 2 Dec 2026: observed) or one #EXT-X-SESSION-DATA line per field
+        // (captured by ryanbr on 1 Dec 2026, address not said; taken to be /api/v2/, where the engine reads it). The
+        // engine must read the server time in the form it gets, put Twitch's current one on the master it answers from
+        // its cache, and ask the backup masters on the same API. The newer form on the old address is not seen yet: it
+        // is a "todo" (backlog A40), since the engine picks its reader from the address only.
+        const twitchInfoTime = text => text.match(/SERVER-TIME="([0-9.]+)"/)?.[1];
+        const sessionDataTime = text => text.match(/#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE="([^"]+)"/)?.[1];
+        for (const { form, usher, v2, serverTimeOf, sessionData = null, todo } of [
+            { form: '#EXT-X-TWITCH-INFO', usher: USHER, v2: false, serverTimeOf: twitchInfoTime },
+            { form: '#EXT-X-SESSION-DATA', usher: USHER_V2, v2: true, serverTimeOf: sessionDataTime },
+            { form: '#EXT-X-SESSION-DATA', usher: USHER, v2: false, serverTimeOf: sessionDataTime, sessionData: true,
+                todo: 'A40: on /api/channel/hls/ the engine reads the older form only, so the player keeps a stale server time' }
         ]) {
-            await t.test(`master from ${new URL(usher).pathname.replace(/channel\/.*/, '')} (${form}): Twitch's current server time, backups on the same API, ads blocked, break end seen`, async () => {
+            await t.test(`master from ${new URL(usher).pathname.replace(/channel\/.*/, '')} (${form}): Twitch's current server time, backups on the same API, ads blocked, break end seen`, { todo }, async () => {
                 const fake = await openFakeTwitch(browser, script);
                 try {
                     const { state } = fake.twitch;
+                    state.sessionData = sessionData;
                     await fake.useMaster(usher);
                     // The second request is answered from the engine's cache: the clock must still be Twitch's current one.
                     for (const which of ['first', 'second']) {

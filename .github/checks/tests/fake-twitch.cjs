@@ -10,7 +10,7 @@ const CHANNEL = 'fixture_channel';
 const WEAVER = 'https://video-weaver.fixture.hls.ttvnw.net/v1/playlist/';
 const EDGE = 'https://video-edge.fixture.abs.hls.ttvnw.net/v1/segment/';
 const USHER = 'https://usher.ttvnw.net/api/channel/hls/' + CHANNEL + '.m3u8?allow_source=true&token=main&sig=fixture';
-// Twitch's newer API (/api/v2/), whose master carries its session fields as #EXT-X-SESSION-DATA lines.
+// Twitch's newer API (/api/v2/), whose master is taken to carry its session fields as #EXT-X-SESSION-DATA lines.
 const USHER_V2 = USHER.replace('/api/channel/', '/api/v2/channel/');
 
 function fakeTwitch() {
@@ -28,10 +28,11 @@ function fakeTwitch() {
     // gql / gqlAuth: player type and Authorization header of each access-token request, in order.
     // usher: each master request, in order ({ v2, backup, serverTime }). serverTime: the SERVER-TIME of the last master
     //   served, which moves on one second per master, as Twitch's clock does between two requests.
+    // sessionData: true / false forces the master's form whatever the address (null: the form the address implies).
     const state = {
         mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, backupSkewMs: 0, mainAdsFrom: 0,
         adsFirst: false, fmp4: false, enhanced: false, fail: { gql: {}, backupUsher: 0, backupMedia: 0 }, backupDelayMs: 0, nextMainBody: null,
-        seq: 1000, gql: [], gqlAuth: [], usher: [], serverTime: '1795990000.000', served: {}, unknown: []
+        seq: 1000, gql: [], gqlAuth: [], usher: [], serverTime: '1795990000.000', sessionData: null, served: {}, unknown: []
     };
     // Moment n of the stream starts at date(n): 2 s segments.
     const date = n => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + n * 2000).toISOString();
@@ -39,15 +40,15 @@ function fakeTwitch() {
         '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="' + name + '",NAME="' + name + '",AUTOSELECT=YES,DEFAULT=YES',
         '#EXT-X-STREAM-INF:BANDWIDTH=' + bandwidth + ',RESOLUTION=' + resolution + ',CODECS="' + codecs + '",VIDEO="' + name + '",FRAME-RATE=60.000',
         WEAVER + kind + '-' + name + '.m3u8'];
-    // Twitch's session fields, in the form the address asks: the older one (one #EXT-X-TWITCH-INFO line, what an
-    // anonymous request to /api/channel/hls/ still got on 2 Dec 2026) or the newer one of /api/v2/channel/hls/ (one
-    // #EXT-X-SESSION-DATA line per field, captured by ryanbr on 1 Dec 2026). The engine picks its reader from the
-    // address too (V2API), the way ryanbr's does.
+    // Twitch's session fields, in one of two forms: one #EXT-X-TWITCH-INFO line (what an anonymous request to
+    // /api/channel/hls/ got on 2 Dec 2026: observed) or one #EXT-X-SESSION-DATA line per field (captured by ryanbr on
+    // 1 Dec 2026, address not said). Which address serves the newer form is assumed: /api/v2/, the address the engine
+    // (like ryanbr's) reads it from (V2API). state.sessionData forces a form, for the case not seen yet.
     const master = (kind, v2) => {
         state.serverTime = (Number(state.serverTime) + 1).toFixed(3);
         const fields = [['NODE', 'video-edge-fixture'], ['SERVER-TIME', state.serverTime], ['USER-IP', '0.0.0.0'], ['CLUSTER', 'fixture']];
         return ['#EXTM3U',
-            ...(v2 ? fields.map(([id, value]) => '#EXT-X-SESSION-DATA:DATA-ID="' + id + '",VALUE="' + value + '"')
+            ...((state.sessionData ?? v2) ? fields.map(([id, value]) => '#EXT-X-SESSION-DATA:DATA-ID="' + id + '",VALUE="' + value + '"')
                 : ['#EXT-X-TWITCH-INFO:' + fields.map(([id, value]) => id + '="' + value + '"').join(',')]),
             ...(state.enhanced ? variant(kind, '1440p60', '2560x1440', 'hev1.1.6.L150.B0,mp4a.40.2', 9000000) : []),
             ...variant(kind, 'chunked', '1920x1080', 'avc1.64002A,mp4a.40.2', 6000000),
@@ -192,9 +193,10 @@ self.addEventListener('message', async (event) => {
         clearInterval(self.autoPoll);
         if (data.ms) self.autoPoll = setInterval(() => { pollOnce().catch(() => {}); }, data.ms);
     } else if (data.key === 'fixture-use') {
-        // The variant the player plays (e.g. the HEVC one of an enhanced channel), read from the master on the next poll.
-        self.variant = data.variant;
-        if (data.usher) self.usherUrl = data.usher;
+        // The variant the player plays (e.g. the HEVC one of an enhanced channel) and the master address it asks, read
+        // on the next poll. Each one is changed only when given: choosing the address keeps the variant.
+        if ('variant' in data) self.variant = data.variant;
+        if ('usher' in data) self.usherUrl = data.usher;
         self.mediaUrl = null;
         postMessage({ key: 'fixture-used' });
     } else if (data.key === 'fixture-throw') {

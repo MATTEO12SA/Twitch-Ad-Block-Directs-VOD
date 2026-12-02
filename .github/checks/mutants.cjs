@@ -122,7 +122,10 @@ for (const [id, what, pairs] of MUTANTS) {
         const run = runFile(testFile, file);
         if (run.status !== 0) {
             // Seen only when a named check failed: a file that crashed or ran past its time says nothing about the bug.
-            const failed = [...(run.stdout || '').matchAll(/^\s*not ok \d+ - (.+)$/gm)].map(m => m[1]).filter(n => !/^tests[\\/]/.test(n));
+            // A "todo" test ("not ok N - name # TODO reason") fails on every copy, the intact script included: never a
+            // witness.
+            const failed = [...(run.stdout || '').matchAll(/^\s*not ok \d+ - (.+)$/gm)].map(m => m[1])
+                .filter(n => !/^tests[\\/]/.test(n) && !/\s# TODO\b/.test(n));
             if (!failed.length) { unclear = path.basename(testFile) + (run.signal ? ' a dépassé son délai' : ' s\'est arrêté sans test en échec'); continue; }
             killers.push(path.basename(testFile) + ' (' + failed.slice(0, 3).join(' | ') + ')');
             // Seen once is enough, unless every file that sees it is wanted (--all-files, for an audit).

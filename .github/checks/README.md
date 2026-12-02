@@ -23,7 +23,7 @@
     - `pub-annoncee-gardee` : les annonces de pub restent dans la playlist ;
     - `api-v2-ignoree` : la nouvelle adresse est lue comme l'ancienne ;
     - `secours-ancienne-api` : les flux de secours sont demandés sur l'ancienne adresse.
-- **Tests « à faire » de la phase 2** (`page-player.cjs`, groupe « phase 2 ») : chacun décrit le comportement voulu et échoue aujourd'hui, pour la bonne raison (vérifié). Il est marqué « à faire » : la batterie reste verte, et la correction n'aura qu'à retirer la marque. À côté, un test « garde » fixe ce qui doit rester vrai après la correction.
+- **Tests « à faire » de la phase 2** (`page-player.cjs`, groupe « phase 2 ») : chacun décrit le comportement voulu et échoue aujourd'hui, pour la bonne raison (vérifié). Il est marqué « à faire » : la batterie reste verte, et la correction n'aura qu'à retirer la marque. À côté, un test « garde » fixe ce qui doit rester vrai après la correction. Un test « à faire » échoue sur toutes les copies, y compris le script intact : `mutants.cjs` ne le compte donc jamais comme ayant vu un bug exprès.
 
   | Piste | Comportement voulu | Ce que fait le script aujourd'hui | Garde |
   |---|---|---|---|

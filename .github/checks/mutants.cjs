@@ -22,6 +22,9 @@ const MUTANTS = [
     ['secours-jamais-pris', 'un flux de secours propre n\'est jamais choisi', [['if (!backupHasAds && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) {', 'if (false) {']]],
     ['segments-pub-passent', 'les segments de pub ne sont plus remplacés par la vidéo vide', [['                AdSegmentCache.set(segmentUrl, Date.now());\n                hasStrippedAdSegments = true;', '                hasStrippedAdSegments = true;']]],
     ['video-vide-cassee', 'la vidéo vide qui remplace une pub est vide pour de bon (0 octet)', [['                    return new Response(BLANK_MP4);', '                    return new Response(new Blob([]));']]],
+    ['pub-annoncee-gardee', 'les segments de pub annoncés d\'avance (faible latence) restent dans la playlist', [['if (lines[i].startsWith(\'#EXT-X-TWITCH-PREFETCH:\') || lines[i].startsWith(\'#EXT-X-PRELOAD-HINT:\')) {', 'if (false) {']]],
+    ['api-v2-ignoree', 'la playlist principale de la nouvelle API de Twitch (/api/v2/) est lue comme l\'ancienne', [['V2API = url.includes(\'/api/v2/\');', 'V2API = false;']]],
+    ['secours-ancienne-api', 'les flux de secours sont demandés sur l\'ancienne API même quand Twitch sert la nouvelle', [['(V2API ? \'v2/\' : \'\') + \'channel/hls/\'', '\'channel/hls/\'']]],
     ['fin-de-pub-jamais', 'la fin de la pub n\'est jamais vue', [['                streamInfo.IsShowingAd = false;\n                streamInfo.IsStrippingAdSegments = false;', '                streamInfo.IsStrippingAdSegments = false;']]],
     ['rechargement-fin-oublie', 'pas de rechargement en fin de pub après un flux de secours', [['                    if (streamInfo.LastCommittedBackupPlayerType) {\n                        const isAutoplay', '                    if (false) {\n                        const isAutoplay']]],
     ['rechargement-fin-coupe', 'pas de rechargement en fin de pub après des segments vidés', [['const shouldReload = streamInfo.IsUsingModifiedM3U8 || (ReloadPlayerAfterAd && !cycleRescuedCleanly);', 'const shouldReload = false;']]],
@@ -119,7 +122,10 @@ for (const [id, what, pairs] of MUTANTS) {
         const run = runFile(testFile, file);
         if (run.status !== 0) {
             // Seen only when a named check failed: a file that crashed or ran past its time says nothing about the bug.
-            const failed = [...(run.stdout || '').matchAll(/^\s*not ok \d+ - (.+)$/gm)].map(m => m[1]).filter(n => !/^tests[\\/]/.test(n));
+            // A "todo" test ("not ok N - name # TODO reason") fails on every copy, the intact script included: never a
+            // witness.
+            const failed = [...(run.stdout || '').matchAll(/^\s*not ok \d+ - (.+)$/gm)].map(m => m[1])
+                .filter(n => !/^tests[\\/]/.test(n) && !/\s# TODO\b/.test(n));
             if (!failed.length) { unclear = path.basename(testFile) + (run.signal ? ' a dépassé son délai' : ' s\'est arrêté sans test en échec'); continue; }
             killers.push(path.basename(testFile) + ' (' + failed.slice(0, 3).join(' | ') + ')');
             // Seen once is enough, unless every file that sees it is wanted (--all-files, for an audit).

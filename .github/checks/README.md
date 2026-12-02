@@ -1,5 +1,46 @@
 # Validation et contribution
 
+## Tests de la phase 2 et faux Twitch au format réel — 2 décembre 2026 (script inchangé, 38.1.2)
+
+À la demande : tester sans toucher au script pendant qu'il est utilisé quelques jours.
+
+- **Faux Twitch au format réel** :
+  - La forme des playlists a été relevée sur le vrai Twitch avec une sonde en lecture seule (jeton anonyme). Seuls les noms des balises et des champs sont lus, les valeurs sont masquées.
+  - Le faux Twitch en reprend les lignes, avec des valeurs fictives :
+    - `EXT-X-TWITCH-ELAPSED-SECS` ;
+    - les `DATERANGE` `timestamp` et `twitch-trigger` (présente dans toutes les playlists, elle ne doit jamais passer pour une pub) ;
+    - les segments annoncés d'avance `#EXT-X-TWITCH-PREFETCH`, que le lecteur charge avant qu'ils soient listés.
+  - La playlist principale existe sous **deux formats** :
+    - l'ancien, `#EXT-X-TWITCH-INFO`, **observé** sur `/api/channel/hls/` le 2 décembre ;
+    - le nouveau, une ligne `#EXT-X-SESSION-DATA` par champ, relevé par ryanbr le 1er décembre sans dire sur quelle adresse. Le faux Twitch le sert sur `/api/v2/channel/hls/` : c'est une **supposition**, celle du script (comme celui de ryanbr, il choisit sa lecture d'après l'adresse).
+
+    L'heure du serveur de Twitch avance d'une seconde à chaque playlist principale servie : quand le script répond depuis sa copie gardée, le lecteur doit recevoir l'heure actuelle de Twitch, pas l'ancienne. Les flux de secours doivent être demandés sur la même version de l'API. Le cas pas encore vu, le nouveau format sur l'ancienne adresse, est un test « à faire » (piste A40) : le script y garde une heure périmée.
+- **Nouvelles vérifications** :
+  - pendant une pub, aucun segment de pub annoncé d'avance n'arrive au lecteur ;
+  - quand tous les flux ont des pubs, plus aucune ligne d'annonce ;
+  - sur chacune des deux adresses : le lecteur reçoit l'heure actuelle de Twitch, les flux de secours sont demandés sur la même API, les pubs sont bloquées et la fin de la pub est vue.
+  - Nouveaux bugs exprès, tous vus :
+    - `pub-annoncee-gardee` : les annonces de pub restent dans la playlist ;
+    - `api-v2-ignoree` : la nouvelle adresse est lue comme l'ancienne ;
+    - `secours-ancienne-api` : les flux de secours sont demandés sur l'ancienne adresse.
+- **Tests « à faire » de la phase 2** (`page-player.cjs`, groupe « phase 2 ») : chacun décrit le comportement voulu et échoue aujourd'hui, pour la bonne raison (vérifié). Il est marqué « à faire » : la batterie reste verte, et la correction n'aura qu'à retirer la marque. À côté, un test « garde » fixe ce qui doit rester vrai après la correction. Un test « à faire » échoue sur toutes les copies, y compris le script intact : `mutants.cjs` ne le compte donc jamais comme ayant vu un bug exprès.
+
+  | Piste | Comportement voulu | Ce que fait le script aujourd'hui | Garde |
+  |---|---|---|---|
+  | A15 | Le moteur vidéo de Twitch signale une erreur mais continue : le stream n'est pas rechargé | il recharge tout de suite | un moteur qui signale une erreur puis se tait, image figée, est toujours remplacé (sans l'erreur, rien ne le remplace en 9 s : vérifié, la garde repose bien sur ce chemin) |
+  | A33 | Les identifiants vus sur la requête GraphQL d'un **autre** service ne servent jamais aux jetons de secours | **prouvé** : les jetons de secours sont demandés avec l'identifiant de l'autre service | les identifiants de Twitch servent bien aux jetons |
+  | A34 | Une pause faite avec les commandes multimédias du navigateur (touches, bouton de la barre d’outils), onglet caché, tient au retour sur l’onglet | la vidéo repart | un stream mis en pause par Twitch, onglet caché, repart au retour |
+  | A35 | Pendant une pub, un flux de secours bloqué sur un trou du tampon saute après le trou | rien ne le secourt avant la fin de la pub | — |
+
+  Et dans `live-faults.cjs` :
+
+  | Piste | Comportement voulu | Ce que fait le script aujourd'hui |
+  |---|---|---|
+  | A40 | Le nouveau format (`#EXT-X-SESSION-DATA`) servi sur l'ancienne adresse : l'heure du serveur est lue quand même | il ne lit que l'ancien format sur l'ancienne adresse : le lecteur garde une heure périmée (cas pas encore vu sur Twitch) |
+
+- **Trouvé en passant** (pas corrigé, script inchangé) : le rapport de l'alarme « pub ratée » cite `timestamp` parmi les « annonces inconnues ». C'est une ligne normale de toutes les playlists de Twitch, donc du bruit dans le rapport (piste A39).
+- **Vérification** (ciblée, script inchangé) : 85 tests Node et 131 tests navigateur réussis, plus les 5 « à faire » ; 9 bugs exprès ciblés vus sur 9 (les 3 nouveaux, et ceux dont les tests ont bougé : flux de secours, segments vidés, renumérotation, alarme, autre vaft, lecteur mort).
+
 ## Version 38.1.2 — 1er décembre 2026
 
 - Base : `main` après la refonte des tests (commit `d4dd784`, script 38.1.1).
@@ -16,7 +57,7 @@
 
 Le but : quand toute la batterie passe, pouvoir publier avec la plus grande confiance possible. Un test n'a de valeur que s'il échoue quand le script est cassé : c'est désormais mesuré, au lieu de compter les tests verts.
 
-- **Les tests des tests (`mutants.cjs`, `npm run test:mutants`)** : 46 copies du script (47 depuis la 38.1.2), chacune avec un bug réaliste mis exprès (pub plus détectée, flux de secours jamais pris, segments de pub qui passent, fin de pub jamais vue, « Auto » figé, son ou pause de la personne ignorés, surveillance dédoublée, deux vaft actifs, lecteur mort laissé, VOD ou pub à la pause qui passent, alarme muette ou fausse…). Chaque copie passe dans toute la batterie, et chacune doit faire échouer au moins un test. Les contrôles qui ne gardent que le texte exact (empreinte du moteur, comparaison avec le module VOD validé) sont sautés sur ces copies : on mesure si un test de **comportement** voit le bug.
+- **Les tests des tests (`mutants.cjs`, `npm run test:mutants`)** : 46 copies du script (50 depuis le 2 décembre 2026), chacune avec un bug réaliste mis exprès (pub plus détectée, flux de secours jamais pris, segments de pub qui passent, fin de pub jamais vue, « Auto » figé, son ou pause de la personne ignorés, surveillance dédoublée, deux vaft actifs, lecteur mort laissé, VOD ou pub à la pause qui passent, alarme muette ou fausse…). Chaque copie passe dans toute la batterie, et chacune doit faire échouer au moins un test. Les contrôles qui ne gardent que le texte exact (empreinte du moteur, comparaison avec le module VOD validé) sont sautés sur ces copies : on mesure si un test de **comportement** voit le bug.
   - Avant la refonte : 31 bugs vus sur 42 (les 4 autres ont été ajoutés ensuite, pour des comportements qui n'étaient plus vérifiés du tout). Ratés : « Auto » figé, pause de la personne relancée, surveillance dédoublée, deux vaft actifs, jeton plus en `popout`, réponse 204 qui plante, pas de rechargement en fin de pub aux segments vidés, erreur qui laisse le lecteur attendre, lecteur bloqué jamais secouru, correction de retard sur une VOD, bandeau vide.
   - Après : 46 bugs vus sur 46, chacun par un test nommé (vu en premier par `engine.test.cjs` 15 fois, `page-player.cjs` 12, `live-engine.cjs` 8, `live-faults.cjs`, `vod.test.cjs` et `alarm.test.cjs` 3 chacun, `client-ads.test.cjs` 2).
   - Sur GitHub, à la main : onglet Actions, « Userscript checks », « Run workflow » (tâche `mutants`, environ une heure).
@@ -43,7 +84,7 @@ Ce que la batterie ne peut pas prouver, et pourquoi :
 - **Le navigateur des essais est sans compte, sans son et sans fenêtre** : pas de vraie qualité Source (il reste en « Auto », 720p au plus), pas d'onglet vraiment caché (on imite le signal), pas de son réel, et Twitch y envoie moins de pubs qu'à un compte.
 - **Les vraies pubs ne se commandent pas** : la chasse aux pubs dépend de ce que Twitch envoie ce jour-là.
 - **Firefox n'est pas testé automatiquement** : le script ne peut pas y modifier les réglages du lecteur gardés dans le navigateur (chemin `localStorageHookFailed`).
-- **Les bugs exprès sont 47 bugs choisis**, pas tous les bugs possibles.
+- **Les bugs exprès sont 50 bugs choisis**, pas tous les bugs possibles.
 
 À vérifier à la main, de temps en temps et avant une version importante (Edge, Violentmonkey, TwitchNoSub, ton compte) :
 
@@ -356,10 +397,10 @@ Les tests sont rangés par partie du script (refonte du 29 novembre 2026). Les d
 | `tests/native-xhr.cjs` | 88 (dont 4 groupes) | Filtre VOD dans Chrome et Edge, en pré-roll et en mid-roll : réponse XML vide avec les événements natifs, en-têtes, types de réponse, annulation, réutilisation, appels synchrones, CSP, coexistence, et pub à la pause en `fetch` à travers le crochet du moteur. |
 | `tests/live-engine.cjs` | 14 (dont 1 groupe) | Le moteur des directs de bout en bout face à un faux Twitch, sans Internet. Le Worker du lecteur est reconstruit par le script, avec tout son code. Il vérifie que :<ul><li>une playlist propre passe telle quelle ;</li><li>une pub est remplacée par un flux de secours propre, avec le bandeau et les lignes de console ;</li><li>la fin de pub est vue et le lecteur rechargé ;</li><li>un flux de secours numéroté plus bas que le direct arrive au lecteur avec la numérotation du direct (38.1.0), même avec ses dates décalées de 1,6 s et une playlist du direct qui finit par des pubs (38.1.1) ;</li><li>quand tous les flux de secours ont des pubs, chaque segment de pub devient la vidéo vide du moteur, sans nouveau jeton ni rechargement pendant la pub (38.1.0) ;</li><li>une playlist non suivie avec pub fait recharger le lecteur, une VOD et le mini-lecteur non (38.1.0) ;</li><li>une qualité écrite puis effacée par la page se lit comme effacée, à travers la copie des réglages du script (38.1.1) ;</li><li>la pub qui rétrécit le stream est retirée, et reste en place avec le réglage `matteo12sa_blockShrinkAds = 'false'` ;</li><li>aucune demande ne sort du faux Twitch, et aucune alarme « pub ratée » ne sonne pendant ces étapes normales ;</li><li>des segments de pub sous une annonce inconnue, puis une étiquette de pub sur la page, font sonner l'alarme (38.0.9).</li></ul> |
 
-| `tests/live-faults.cjs` | 10 (dont 1 groupe) | Le moteur des directs quand Twitch fonctionne mal, face au faux Twitch commun (`tests/fake-twitch.cjs`) : jeton de secours refusé, vide (204) ou lent (7 s), flux de secours absent (403, 404), panne interne du moteur, demandes qui se chevauchent pendant une recherche lente, pub qui finit pendant une recherche (défaut trouvé par ce test, corrigé en 38.1.2), pré-roll dont la playlist commence par des pubs, chaîne fMP4, chaîne HEVC (passage sur une échelle AVC), réponse vide. À chaque fois : playlist reçue vite, aucun segment de pub servi au lecteur, aucune erreur. |
-| `tests/page-player.cjs` | 13 (dont 1 groupe) | La partie « page » face à un faux lecteur de Twitch construit comme le vrai, avec une vraie `<video>` et de vrais clics : rechargement de fin de pub (un seul, nouveau lecteur, nouveau jeton) et bandeau « Pub bloquée » ; qualité « Auto », qualité choisie, choix effacé par Twitch ; son coupé par la personne ou par Twitch ; pause de la personne, même juste après un coup du script ; une seule surveillance malgré dix retours sur l'onglet ; roue de chargement pendant une pub (et rien quand tous les secours ont des pubs) ; image figée après une pub, onglet visible ou caché (que Twitch voit visible) ; lecteur mort, même s'il paraît en pause ; VOD ; autre vaft déjà actif ; jeton du lecteur demandé en `popout`. |
+| `tests/live-faults.cjs` | 13 (dont 1 groupe, 1 « à faire ») | Le moteur des directs quand Twitch fonctionne mal, face au faux Twitch commun (`tests/fake-twitch.cjs`) : jeton de secours refusé, vide (204) ou lent (7 s), flux de secours absent (403, 404), panne interne du moteur, demandes qui se chevauchent pendant une recherche lente, pub qui finit pendant une recherche (défaut trouvé par ce test, corrigé en 38.1.2), pré-roll dont la playlist commence par des pubs, chaîne fMP4, chaîne HEVC (passage sur une échelle AVC), playlist principale sur chacune des deux adresses de Twitch (heure du serveur, flux de secours sur la même API ; le nouveau format sur l'ancienne adresse est « à faire », A40), réponse vide. À chaque fois : playlist reçue vite, aucun segment de pub servi au lecteur, aucune erreur. |
+| `tests/page-player.cjs` | 21 (dont 2 groupes, et 4 tests « à faire » de la phase 2) | La partie « page » face à un faux lecteur de Twitch construit comme le vrai, avec une vraie `<video>` et de vrais clics : rechargement de fin de pub (un seul, nouveau lecteur, nouveau jeton) et bandeau « Pub bloquée » ; qualité « Auto », qualité choisie, choix effacé par Twitch ; son coupé par la personne ou par Twitch ; pause de la personne, même juste après un coup du script ; une seule surveillance malgré dix retours sur l'onglet ; roue de chargement pendant une pub (et rien quand tous les secours ont des pubs) ; image figée après une pub, onglet visible ou caché (que Twitch voit visible) ; lecteur mort, même s'il paraît en pause ; VOD ; autre vaft déjà actif ; jeton du lecteur demandé en `popout`. |
 
-Vérification que ces tests attrapent de vrais défauts : `mutants.cjs` fait passer 47 copies du script cassées exprès dans toute la batterie, et chacune doit faire échouer un test nommé (voir la refonte de décembre 2026 en haut). Avant cela : la 38.0.5 échoue au faux Twitch quand tous les flux de secours ont des pubs, car elle en garde un avec pub (défaut corrigé en 38.0.6), et la 38.0.6 échoue sur la pub qui rétrécit, dont le retrait date de la 38.0.7.
+Vérification que ces tests attrapent de vrais défauts : `mutants.cjs` fait passer 50 copies du script cassées exprès dans toute la batterie, et chacune doit faire échouer un test nommé (voir la refonte de décembre 2026 en haut). Avant cela : la 38.0.5 échoue au faux Twitch quand tous les flux de secours ont des pubs, car elle en garde un avec pub (défaut corrigé en 38.0.6), et la 38.0.6 échoue sur la pub qui rétrécit, dont le retrait date de la 38.0.7.
 
 Les essais sur le vrai Twitch (démarrage, pubs simulées, qualité, onglet caché, pause, son, navigation, réseau, démarrage tardif, TwitchNoSub, VOD) se font hors dépôt. Leurs résultats sont résumés dans chaque version ci-dessus.
 La réponse locale utilise une URL `data:`. Son `responseURL` est donc local. Une politique CSP interdisant `data:` dans `connect-src` entraîne une erreur native : la suite vérifie cette limite, elle ne la contourne pas. Les captures utilisateur confirment l'acceptation de cette réponse dans la session Twitch testée.

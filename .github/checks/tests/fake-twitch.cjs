@@ -7,18 +7,24 @@
 const assert = require('node:assert/strict');
 
 const CHANNEL = 'fixture_channel';
-const WEAVER = 'https://video-weaver.fixture.hls.ttvnw.net/v1/playlist/';
-const EDGE = 'https://video-edge.fixture.abs.hls.ttvnw.net/v1/segment/';
-const USHER = 'https://usher.ttvnw.net/api/channel/hls/' + CHANNEL + '.m3u8?allow_source=true&token=main&sig=fixture';
-// Twitch's newer API (/api/v2/), whose master is taken to carry its session fields as #EXT-X-SESSION-DATA lines.
-const USHER_V2 = USHER.replace('/api/channel/', '/api/v2/channel/');
+// The hosts real Twitch uses (probe of 2 Dec 2026, and ryanbr's captures of 1-2 Dec 2026): media playlists on
+// *.playlist.ttvnw.net, segments on *.j.cloudfront.hls.ttvnw.net. Real paths are opaque ids; the fake keeps readable
+// names (main-chunked.m3u8, live-1000.ts, ad-1000.ts) so a test can pick a variant and tell an ad segment from a live
+// one. Real ad segments are not told apart by their address: the engine never relies on it.
+const WEAVER = 'https://fixture.playlist.ttvnw.net/v1/playlist/';
+const EDGE = 'https://fixture.j.cloudfront.hls.ttvnw.net/v1/segment/';
+// The master address of the real web player: /api/v2/ (66 logged sessions out of 66), whose master carries its
+// session fields as #EXT-X-SESSION-DATA lines and its variants without #EXT-X-MEDIA groups.
+const USHER = 'https://usher.ttvnw.net/api/v2/channel/hls/' + CHANNEL + '.m3u8?allow_source=true&token=main&sig=fixture';
+// The older address, which the player no longer asks but Twitch still serves (#EXT-X-TWITCH-INFO, #EXT-X-MEDIA groups).
+const USHER_V1 = USHER.replace('/api/v2/channel/', '/api/channel/');
 
 function fakeTwitch() {
     // mainAds / backupAds: the live (page) playlist / every backup playlist carries a stitched ad.
     // maf: Twitch's "stream shrinks" marker. unmarked: ad segments under an ad marker the script does not know.
     // backupBehind: the backups number the same moments this much lower (38.1.0); their EXT-X-TWITCH-LIVE-SEQUENCE stays
     //   the page's (Purple B-054). backupSkewMs: added to the backups' dates (up to 1.6 s after stitched breaks, B-057).
-    // mainAdsFrom: index of the first ad segment of the live playlist (a midroll at the end of the playlist).
+    // mainAdsFrom: index of the first ad segment of the live playlist (a midroll at the end of the playlist), below 4.
     // adsFirst: the live playlist opens with 2 ad segments, and its LIVE-SEQUENCE numbers the first live one (B-060).
     // fmp4: fMP4 segments with an init map (1 top channel in 5). enhanced: the master offers HEVC 1440p first.
     // fail: what goes wrong. gql[playerType or '*'] = HTTP status, or 'slow' (answered after 7 s, past the 5 s limit);
@@ -28,60 +34,96 @@ function fakeTwitch() {
     // gql / gqlAuth: player type and Authorization header of each access-token request, in order.
     // usher: each master request, in order ({ v2, backup, serverTime }). serverTime: the SERVER-TIME of the last master
     //   served, which moves on one second per master, as Twitch's clock does between two requests.
-    // sessionData: true / false forces the master's form whatever the address (null: the form the address implies).
+    // masterForm: 'v2' / 'v1' forces the master's whole form (session fields and variants) whatever the address; null:
+    //   the form of the address.
     const state = {
         mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, backupSkewMs: 0, mainAdsFrom: 0,
         adsFirst: false, fmp4: false, enhanced: false, fail: { gql: {}, backupUsher: 0, backupMedia: 0 }, backupDelayMs: 0, nextMainBody: null,
-        seq: 1000, gql: [], gqlAuth: [], usher: [], serverTime: '1795990000.000', sessionData: null, served: {}, unknown: []
+        seq: 1000, gql: [], gqlAuth: [], usher: [], serverTime: '1795990000.000', masterForm: null, served: {}, unknown: []
     };
     // Moment n of the stream starts at date(n): 2 s segments.
     const date = n => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + n * 2000).toISOString();
-    const variant = (kind, name, resolution, codecs, bandwidth) => [
-        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="' + name + '",NAME="' + name + '",AUTOSELECT=YES,DEFAULT=YES',
-        '#EXT-X-STREAM-INF:BANDWIDTH=' + bandwidth + ',RESOLUTION=' + resolution + ',CODECS="' + codecs + '",VIDEO="' + name + '",FRAME-RATE=60.000',
-        WEAVER + kind + '-' + name + '.m3u8'];
-    // Twitch's session fields, in one of two forms: one #EXT-X-TWITCH-INFO line (what an anonymous request to
-    // /api/channel/hls/ got on 2 Dec 2026: observed) or one #EXT-X-SESSION-DATA line per field (captured by ryanbr on
-    // 1 Dec 2026, address not said). Which address serves the newer form is assumed: /api/v2/, the address the engine
-    // (like ryanbr's) reads it from (V2API). state.sessionData forces a form, for the case not seen yet.
+    // One variant of a master, in the form of its address (observed 2 Dec 2026, probe-master-format.cjs and ryanbr's
+    // captures). Newer (/api/v2/): no #EXT-X-MEDIA group, the variant named by STABLE-VARIANT-ID / IVS-NAME, the first
+    // (best) one marked IVS-VARIANT-SOURCE="source". Older (/api/): an #EXT-X-MEDIA group per variant, named by VIDEO.
+    // name: the fake's key for the variant, in its URL and as the older form's group ('chunked', as Twitch names the
+    // source group); label: its real name, when it differs.
+    const variant = (kind, newForm, { name, label = name, resolution, codecs, bandwidth, score }, source) => {
+        const info = '#EXT-X-STREAM-INF:BANDWIDTH=' + bandwidth + ',RESOLUTION=' + resolution + ',CODECS="' + codecs + '"';
+        const url = WEAVER + kind + '-' + name + '.m3u8';
+        return newForm ? [info + ',FRAME-RATE=60.000,SCORE=' + score.toFixed(2) + ',STABLE-VARIANT-ID="' + label + '",IVS-NAME="' + label +
+                '",IVS-VARIANT-SOURCE="' + (source ? 'source' : 'transcode') + '"', url]
+            : ['#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="' + name + '",NAME="' + label + (source ? ' (source)' : '') + '",AUTOSELECT=YES,DEFAULT=YES',
+                info + ',VIDEO="' + name + '",FRAME-RATE=60.000', url];
+    };
+    const hevc = { name: '1440p60', resolution: '2560x1440', codecs: 'hev1.1.6.L150.B0,mp4a.40.2', bandwidth: 9000000, score: 8 };
+    const avc = [{ name: 'chunked', label: '1080p60', resolution: '1920x1080', codecs: 'avc1.64002A,mp4a.40.2', bandwidth: 6000000, score: 7 },
+        { name: '720p60', resolution: '1280x720', codecs: 'avc1.4D401F,mp4a.40.2', bandwidth: 3000000, score: 6 }];
+    // Twitch's session fields, in the form of the address: one #EXT-X-TWITCH-INFO line on /api/ (observed 2 Dec 2026),
+    // one #EXT-X-SESSION-DATA line per field on /api/v2/ (observed 2 Dec 2026, the real player's address), after a first
+    // line listing the media Twitch cannot serve. Fictional values; the real ones include the viewer's address and
+    // signed data.
+    const sessionFields = serverTime => [['NODE', 'fixture.j.cloudfront.hls.ttvnw.net'], ['MANIFEST-NODE-TYPE', 'weaver_cluster'],
+        ['MANIFEST-NODE', 'elastic-weaver.fixture'], ['SUPPRESS', 'true'], ['SERVER-TIME', serverTime], ['TRANSCODESTACK', '2025-Transcode-ELT-V1'],
+        ['TRANSCODEMODE', 'cbr_v1'], ['USER-IP', '0.0.0.0'], ['SERVING-ID', 'fixture'], ['CLUSTER', 'cloudfront_fixture'], ['ABS', 'true'],
+        ['VIDEO-SESSION-ID', '1'], ['BROADCAST-ID', '1'], ['STREAM-TIME', '1000.0'], ['FUTURE', 'true'], ['B', 'false'], ['D', 'false'],
+        ['USER-COUNTRY', 'FR'], ['MANIFEST-CLUSTER', 'fixture'], ['ORIGIN', 'fixture'], ['C', 'fixture'], ['E', 'fixture']];
     const master = (kind, v2) => {
         state.serverTime = (Number(state.serverTime) + 1).toFixed(3);
-        const fields = [['NODE', 'video-edge-fixture'], ['SERVER-TIME', state.serverTime], ['USER-IP', '0.0.0.0'], ['CLUSTER', 'fixture']];
+        const newForm = state.masterForm ? state.masterForm === 'v2' : v2;
+        const fields = sessionFields(state.serverTime);
         return ['#EXTM3U',
-            ...((state.sessionData ?? v2) ? fields.map(([id, value]) => '#EXT-X-SESSION-DATA:DATA-ID="' + id + '",VALUE="' + value + '"')
+            ...(newForm ? [['com.amazon.ivs.unavailable-media', 'W10='], ...fields].map(([id, value]) => '#EXT-X-SESSION-DATA:DATA-ID="' + id + '",VALUE="' + value + '"')
                 : ['#EXT-X-TWITCH-INFO:' + fields.map(([id, value]) => id + '="' + value + '"').join(',')]),
-            ...(state.enhanced ? variant(kind, '1440p60', '2560x1440', 'hev1.1.6.L150.B0,mp4a.40.2', 9000000) : []),
-            ...variant(kind, 'chunked', '1920x1080', 'avc1.64002A,mp4a.40.2', 6000000),
-            ...variant(kind, '720p60', '1280x720', 'avc1.4D401F,mp4a.40.2', 3000000), ''].join('\n');
+            ...(state.enhanced ? [hevc, ...avc] : avc).flatMap((v, i) => variant(kind, newForm, v, i === 0)), ''].join('\n');
     };
+    // A DATERANGE line of Twitch's (ID first, as Twitch writes them all).
+    const dateRange = (id, cls, at, attributes) => '#EXT-X-DATERANGE:ID="' + id + '",CLASS="' + cls + '",START-DATE="' + at + '",' + attributes;
+    const streamSource = (n, at, value) => dateRange('source-' + n, 'twitch-stream-source', at, 'END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="' + value + '"');
     const media = ({ ads = false, behind = 0, skewMs = 0, adsFrom = 0, adsFirst = false } = {}) => {
         const count = 4;
-        const adSegment = k => ads && (adsFirst ? k < 2 : k >= adsFrom) || (state.unmarked && !ads && k >= 2);
-        const firstLive = [...Array(count).keys()].find(k => !adSegment(k)) ?? 0;
+        assert.ok(adsFrom < count, 'mainAdsFrom must point at a segment of the playlist (below ' + count + ')');
+        const indexes = [...Array(count).keys()];
+        // stitched: a segment of a stitched ad; adSegment: any segment that is not live (a stitched ad, or an ad under a
+        // marker the script does not know).
+        const stitched = k => ads && (adsFirst ? k < 2 : k >= adsFrom);
+        const adSegment = k => stitched(k) || (state.unmarked && !ads && k >= 2);
+        const firstLive = indexes.find(k => !adSegment(k)) ?? 0;
         const ext = state.fmp4 ? '.mp4' : '.ts';
-        // The lines a real live playlist carries (measured 2 Dec 2026 with outils-test-twitch\sondes\probe-master-format.cjs),
-        // with fictional values: Twitch's trigger marker is in every playlist and must never be read as an ad.
+        // The lines a real live playlist carries (probe-master-format.cjs and ryanbr's captures, 1-2 Dec 2026), with
+        // fictional values: Twitch's trigger marker is in every playlist and must never be read as an ad.
         const lines = ['#EXTM3U', '#EXT-X-VERSION:' + (state.fmp4 ? 6 : 3), '#EXT-X-TARGETDURATION:6',
             '#EXT-X-MEDIA-SEQUENCE:' + (state.seq - behind),
             '#EXT-X-TWITCH-LIVE-SEQUENCE:' + (state.seq + (adsFirst ? firstLive : 0)),
             '#EXT-X-TWITCH-ELAPSED-SECS:' + (state.seq * 2) + '.000',
-            '#EXT-X-DATERANGE:ID="playlist-creation-' + state.seq + '",CLASS="timestamp",START-DATE="' + date(state.seq) + '",END-ON-NEXT=YES,X-SERVER-TIME="1795990000.00"',
-            '#EXT-X-DATERANGE:ID="source-' + state.seq + '",CLASS="twitch-stream-source",START-DATE="' + date(state.seq) + '",END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="live"',
-            '#EXT-X-DATERANGE:ID="trigger-' + state.seq + '",CLASS="twitch-trigger",START-DATE="' + date(state.seq) + '",END-ON-NEXT=YES,X-TV-TWITCH-TRIGGER-URL="https://video-weaver.fixture.hls.ttvnw.net/trigger/fixture"'];
+            '#EXT-X-TWITCH-TOTAL-SECS:' + (state.seq * 2 + 30) + '.000',
+            dateRange('playlist-creation-' + state.seq, 'timestamp', date(state.seq), 'END-ON-NEXT=YES,X-SERVER-TIME="1795990000.00"'),
+            dateRange('playlist-session-' + state.seq, 'twitch-session', date(state.seq), 'END-ON-NEXT=YES,X-TV-TWITCH-SESSIONID="fixture"'),
+            streamSource(state.seq, date(state.seq), 'live'),
+            dateRange('trigger-' + state.seq, 'twitch-trigger', date(state.seq), 'END-ON-NEXT=YES,X-TV-TWITCH-TRIGGER-URL="https://fixture.playlist.ttvnw.net/trigger/fixture"')];
         if (state.fmp4) lines.push('#EXT-X-MAP:URI="' + EDGE + 'init-0.mp4"');
-        if (ads) {
-            lines.push('#EXT-X-DATERANGE:ID="stitched-ad-' + state.seq + '",CLASS="twitch-stitched-ad",START-DATE="' + date(state.seq) + '",DURATION=30.000,' +
-                'X-TV-TWITCH-AD-POD-LENGTH="1",X-TV-TWITCH-AD-POD-POSITION="0",X-TV-TWITCH-AD-ROLL-TYPE="' + (adsFirst ? 'PREROLL' : 'MIDROLL') + '",X-TV-TWITCH-AD-AD-SESSION-ID="fixture"');
-        }
-        if (state.maf) {
-            lines.push('#EXT-X-DATERANGE:ID="maf-ad-' + state.seq + '",CLASS="twitch-maf-ad",START-DATE="' + date(state.seq) + '",PLANNED-DURATION=60.000,END-ON-NEXT=YES,X-TTV-MAF-AD-PRIMARY-POD="6"');
-        }
-        if (state.unmarked && !ads) {
-            lines.push('#EXT-X-DATERANGE:ID="renamed-' + state.seq + '",CLASS="twitch-renamed-ad",START-DATE="' + date(state.seq) + '",DURATION=30.000');
-        }
-        for (let k = 0; k < count; k++) {
+        if (state.maf) lines.push(dateRange('maf-ad-' + state.seq, 'twitch-maf-ad', date(state.seq), 'PLANNED-DURATION=60.000,END-ON-NEXT=YES,X-TTV-MAF-AD-PRIMARY-POD="6"'));
+        if (state.unmarked && !ads) lines.push(dateRange('renamed-' + state.seq, 'twitch-renamed-ad', date(state.seq), 'DURATION=30.000'));
+        // A stitched ad as Twitch writes it (ryanbr's captures of 1-2 Dec 2026): where the ad starts, its DATERANGE, the
+        // source switching to the ad (and back to live after it), a quartile line per ad segment, and a discontinuity at
+        // each change between live and ad.
+        const adStart = indexes.find(stitched);
+        for (const k of indexes) {
+            const at = date(state.seq + k);
+            const enters = stitched(k) && !(k > 0 && stitched(k - 1)), leaves = k > 0 && stitched(k - 1) && !stitched(k);
+            if (enters) {
+                lines.push(dateRange('stitched-ad-' + (state.seq + k), 'twitch-stitched-ad', at, 'DURATION=30.000,X-TV-TWITCH-AD-POD-LENGTH="1",' +
+                    'X-TV-TWITCH-AD-POD-POSITION="0",X-TV-TWITCH-AD-POD-FILLED-DURATION="30",X-TV-TWITCH-AD-ROLL-TYPE="' + (adsFirst ? 'PREROLL' : 'MIDROLL') +
+                    '",X-TV-TWITCH-AD-AD-SESSION-ID="fixture"'), streamSource(state.seq + k, at, 'Amazon|fixture'));
+            }
+            if (leaves) lines.push(streamSource(state.seq + k, at, 'live'));
+            if (stitched(k)) {
+                const quartile = Math.min(k - adStart, 4);
+                lines.push(dateRange('quartile-' + (state.seq + k) + '-' + quartile, 'twitch-ad-quartile', at, 'DURATION=2.000,X-TV-TWITCH-AD-QUARTILE="' + quartile + '"'));
+            }
+            if ((enters && k > 0) || leaves) lines.push('#EXT-X-DISCONTINUITY');
             const ad = adSegment(k);
-            lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(Date.parse(date(state.seq + k)) + skewMs).toISOString());
+            lines.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(Date.parse(at) + skewMs).toISOString());
             lines.push(ad ? '#EXTINF:2.000,Amazon|fixture' : '#EXTINF:2.000,live');
             lines.push(EDGE + (ad ? 'ad-' : 'live-') + (state.seq + k) + ext);
         }
@@ -270,7 +312,7 @@ async function openFakeTwitch(browser, script, { storage = {}, before = [], page
         poll: (ms) => ask({ key: 'fixture-poll' }, ['fixture-playlist', 'fixture-error'], ms),
         pollMany: count => ask({ key: 'fixture-poll-many', count }, ['fixture-polled']),
         useVariant: variant => ask({ key: 'fixture-use', variant }, ['fixture-used']),
-        // The master address the player asks from the next poll on (USHER_V2: Twitch's newer API).
+        // The master address the player asks from the next poll on (USHER_V1: the older address).
         useMaster: usher => ask({ key: 'fixture-use', usher }, ['fixture-used']),
         autoPoll: ms => page.evaluate(ms => window.__fixture.worker.postMessage({ key: 'fixture-autopoll', ms }), ms),
         // Twitch's WASM player throwing inside its worker: the page gets an error event, the worker keeps running.
@@ -313,4 +355,4 @@ async function openFakeTwitch(browser, script, { storage = {}, before = [], page
     return fake;
 }
 
-module.exports = { CHANNEL, WEAVER, USHER, USHER_V2, fakeWorkerCode, openFakeTwitch, segments, prefetches, allLive, sequenceOf, servedBackupFor };
+module.exports = { CHANNEL, WEAVER, USHER, USHER_V1, fakeWorkerCode, openFakeTwitch, segments, prefetches, allLive, sequenceOf, servedBackupFor };

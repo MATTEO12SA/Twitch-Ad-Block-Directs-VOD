@@ -10,7 +10,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { source: script, loadChromium, testBrowsers } = require('./helpers.cjs');
-const { CHANNEL, WEAVER, openFakeTwitch, segments, prefetches, allLive, sequenceOf, servedBackupFor } = require('./fake-twitch.cjs');
+const { WEAVER, USHER, openFakeTwitch, segments, prefetches, allLive, sequenceOf, servedBackupFor } = require('./fake-twitch.cjs');
 const chromium = loadChromium();
 
 for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
@@ -154,7 +154,7 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
         await t.test('untracked playlists: one with ads gets one reload, a VOD and the mini player get none', async () => {
             const from = await fake.messageCount();
             // The mini player's master goes through as served; its variants are remembered.
-            const pbypMaster = await fake.fetchText('https://usher.ttvnw.net/api/channel/hls/' + CHANNEL + '.m3u8?player_type=picture-by-picture&token=pbyp&sig=fixture');
+            const pbypMaster = await fake.fetchText(USHER.split('?')[0] + '?player_type=picture-by-picture&token=pbyp&sig=fixture');
             assert.equal(pbypMaster.key, 'fixture-fetched', pbypMaster.text);
             assert.match(pbypMaster.text, /pbyp-chunked\.m3u8/);
             for (const name of ['pbyp', 'vod']) {

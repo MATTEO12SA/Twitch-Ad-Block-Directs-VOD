@@ -1,5 +1,29 @@
 # Validation et contribution
 
+## Faux Twitch au vrai format de la nouvelle adresse (v2) — 2 décembre 2026 au soir (script inchangé, 38.1.2)
+
+Trouvé en revérifiant le plan de la phase 2 : le vrai lecteur de Twitch demande sa playlist principale à la **nouvelle adresse** `/api/v2/channel/hls/`. C'est le cas dans 66 sessions sur 66 des journaux d'essais réels. Toute la batterie tournait pourtant sur l'ancienne adresse et l'ancienne forme.
+
+- **Relevé sur le vrai Twitch**, à partir de deux sources :
+  - la sonde en lecture seule `probe-master-format.cjs --v2`, avec un jeton anonyme et les valeurs masquées ;
+  - les vraies captures publiées par ryanbr (licence MIT, données seulement).
+- **Ce qu'on y voit :**
+  - Sur la v2, la playlist principale porte ses champs en `#EXT-X-SESSION-DATA`. Elle commence par `com.amazon.ivs.unavailable-media`. Elle n'a **aucun** groupe `#EXT-X-MEDIA` ni attribut `VIDEO`. Chaque variante est nommée par `STABLE-VARIANT-ID` et `IVS-NAME`, et marquée `IVS-VARIANT-SOURCE` (`source` ou `transcode`), avec un `SCORE`.
+  - L'ancienne adresse sert toujours `#EXT-X-TWITCH-INFO` avec ses groupes `#EXT-X-MEDIA`. Le lien entre adresse et format, supposé jusqu'ici, est donc **observé**.
+- **Le faux Twitch sert désormais la v2 par défaut** (`USHER`), au vrai format. L'ancienne adresse (`USHER_V1`) reste testée à part.
+  - Adresses aux vrais noms d'hôtes : playlists de lecture sur `*.playlist.ttvnw.net`, segments sur `*.j.cloudfront.hls.ttvnw.net`.
+  - Les chemins réels sont des identifiants opaques. Le faux Twitch garde des noms lisibles (`main-chunked.m3u8`, `ad-1000.ts`) pour que les tests puissent choisir une variante. Les vrais segments de pub ne se distinguent pas par leur adresse, et le script ne s'y fie jamais.
+- **Playlists de lecture** : en plus, `#EXT-X-TWITCH-TOTAL-SECS` et la ligne `twitch-session`. Une pub est écrite comme Twitch l'écrit :
+  - son `DATERANGE` `twitch-stitched-ad` (avec `POD-FILLED-DURATION`) au début de la pub ;
+  - la source qui passe à la pub, puis revient au direct ;
+  - une ligne `twitch-ad-quartile` par segment de pub ;
+  - une rupture `#EXT-X-DISCONTINUITY` à chaque passage entre direct et pub.
+- **Nouvelle vérification** : sur chaque adresse, la playlist principale arrive au lecteur avec les variantes nommées comme Twitch les nomme. Sur la v2, aucun groupe `#EXT-X-MEDIA` n'est ajouté.
+- **Le test HEVC tourne maintenant sur la forme v2.** Non vérifiable ici : la ligne réécrite garde `IVS-NAME` et `STABLE-VARIANT-ID` de la variante HEVC, et l'effet sur le vrai lecteur est inconnu (peut-être l'étiquette de qualité).
+- **Réglage** `state.masterForm` (`'v2'` ou `'v1'`) : impose toute la forme de la playlist principale, quelle que soit l'adresse (pour le test « à faire » A40). Le mini-lecteur (`picture-by-picture`) passe aussi par la v2.
+- **Laissé pour A29** : l'identifiant d'une pub du faux Twitch change à chaque relevé, alors qu'une vraie pub garde le sien. Rien ne s'y fie aujourd'hui ; à corriger quand une piste comptera les pubs par identifiant.
+- **Vérification** (script inchangé) : 85 tests Node et 131 tests navigateur réussis, plus les 5 « à faire » ; **50 bugs exprès vus sur 50** ; après les relectures, les 15 bugs exprès vus par les tests du moteur relancés.
+
 ## Tests de la phase 2 et faux Twitch au format réel — 2 décembre 2026 (script inchangé, 38.1.2)
 
 À la demande : tester sans toucher au script pendant qu'il est utilisé quelques jours.
@@ -12,7 +36,7 @@
     - les segments annoncés d'avance `#EXT-X-TWITCH-PREFETCH`, que le lecteur charge avant qu'ils soient listés.
   - La playlist principale existe sous **deux formats** :
     - l'ancien, `#EXT-X-TWITCH-INFO`, **observé** sur `/api/channel/hls/` le 2 décembre ;
-    - le nouveau, une ligne `#EXT-X-SESSION-DATA` par champ, relevé par ryanbr le 1er décembre sans dire sur quelle adresse. Le faux Twitch le sert sur `/api/v2/channel/hls/` : c'est une **supposition**, celle du script (comme celui de ryanbr, il choisit sa lecture d'après l'adresse).
+    - le nouveau, une ligne `#EXT-X-SESSION-DATA` par champ, relevé par ryanbr le 1er décembre sans dire sur quelle adresse. Le faux Twitch le sert sur `/api/v2/channel/hls/` : c'est une **supposition**, celle du script (comme celui de ryanbr, il choisit sa lecture d'après l'adresse). *Observé le soir même, voir la section précédente.*
 
     L'heure du serveur de Twitch avance d'une seconde à chaque playlist principale servie : quand le script répond depuis sa copie gardée, le lecteur doit recevoir l'heure actuelle de Twitch, pas l'ancienne. Les flux de secours doivent être demandés sur la même version de l'API. Le cas pas encore vu, le nouveau format sur l'ancienne adresse, est un test « à faire » (piste A40) : le script y garde une heure périmée.
 - **Nouvelles vérifications** :

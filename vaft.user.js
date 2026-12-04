@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAD VAFT MATTEO12SA
 // @namespace    https://github.com/MATTEO12SA/twitch-vaft-violentmonkey
-// @version      38.1.2
+// @version      38.2.0
 // @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions), filtre les pré-rolls et mid-rolls VOD VAST pris en charge, et refuse les pubs fixes dont la pub à la pause.
 // @updateURL    https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
@@ -55,7 +55,7 @@
     // its own), and the number it sets is above every fork's (ryanbr 100, others up to 685 in December 2026), so a
     // vaft loading after it stands down by its own test. Was 93 (vaft 68.5.7): ryanbr's 68.5.14 then ran beside it.
     const ourTwitchAdSolutionsVersion = 9999;// Used to prevent conflicts with outdated versions of the scripts
-    const MATTEO12SA_VERSION = '38.1.2';// MATTEO12SA: shown in the console; a test keeps it equal to @version
+    const MATTEO12SA_VERSION = '38.2.0';// MATTEO12SA: shown in the console; a test keeps it equal to @version
     vaftLog('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (window.top === window.self) vaftLog('Twitch Ad Block ' + MATTEO12SA_VERSION + ' chargé', 'info');
     window[Symbol.for('MATTEO12SA.vaft.version')] = MATTEO12SA_VERSION;// MATTEO12SA: quoted by the missed-ad alarm
@@ -152,6 +152,7 @@
         scope.KeepBackupSessions = true;// keep an ad-laden backup session instead of asking a new token (and a new preroll) on every poll
         scope.BackupSessionMaxAdAgeMs = 60 * 1000;// a session that has carried ads this long is replaced by a new token
         scope.UntrackedReload = true;// reload the player when an untracked live playlist carries ads, see planUntrackedAdReload
+        scope.RemoveBlankedAdMarkers = true;// MATTEO12SA 38.2.0: drop the ad's DATERANGE lines where its segments are blanked, see stripAdSegments
         scope.UntrackedAdReloadAskedAt = 0;// worker side: last reload asked for an untracked playlist
         scope.PictureByPicturePlaylists = new Set();// variants of Twitch's mini player: never tracked, on purpose
     }
@@ -424,6 +425,7 @@
                     ${gqlRequest.toString()}
                     ${parseAttributes.toString()}
                     ${getWasmWorkerJs.toString()}
+                    ${fetchPlaylistWithin.toString()}
                     ${getServerTimeFromM3u8.toString()}
                     ${replaceServerTimeInM3u8.toString()}
                     ${pruneStreamInfos.toString()}
@@ -445,6 +447,7 @@
                     AlignBackupSequence = ${AlignBackupSequence};
                     KeepBackupSessions = ${KeepBackupSessions};
                     UntrackedReload = ${UntrackedReload};
+                    RemoveBlankedAdMarkers = ${RemoveBlankedAdMarkers};
                     ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
                     GQLDeviceID = ${GQLDeviceID ? JSON.stringify(GQLDeviceID) : null};
                     AuthorizationHeader = ${AuthorizationHeader ? JSON.stringify(AuthorizationHeader) : undefined};
@@ -568,7 +571,8 @@
                     } else if (e.data.key == 'PauseResumePlayer') {
                         doTwitchPlayerTask(true, false);
                     } else if (e.data.key == 'ReloadPlayer') {
-                        if (e.data.kind !== 'untracked-ads' || allowUntrackedReload(Date.now())) {// MATTEO12SA
+                        // MATTEO12SA 38.2.0: offline, nothing is reloaded and no untracked-reload allowance is spent.
+                        if (!skipRepairOffline() && (e.data.kind !== 'untracked-ads' || allowUntrackedReload(Date.now()))) {// MATTEO12SA
                             doTwitchPlayerTask(false, true, e.data.kind);
                         }
                     }
@@ -593,23 +597,58 @@
                 this.addEventListener('error', (e) => {
                     if (crashed) return;
                     crashed = true;
-                    // MATTEO12SA: the flag above is per worker, and each reload builds a new one, so a worker failing on every
-                    // start reloaded the player without end. At most two crash reloads per 5 minutes (rrro0orrr 68.5.48).
-                    const crashNow = Date.now();
-                    while (workerCrashReloads.length > 0 && crashNow - workerCrashReloads[0] > 300000) workerCrashReloads.shift();
-                    if (workerCrashReloads.length >= 2) {
-                        if (crashNow - (workerCrashReloads.gaveUpAt || 0) > 300000) {
-                            workerCrashReloads.gaveUpAt = crashNow;
-                            vaftLog('Le lecteur vidéo plante à chaque démarrage : recharge la page (F5)', 'warn');
+                    const errorText = (e && e.message) || 'unknown error';
+                    const reloadAfterCrash = () => {
+                        if (skipRepairOffline()) {// MATTEO12SA 38.2.0: no attempt spent offline; the next error is acted on again
+                            crashed = false;
+                            return;
                         }
+                        // MATTEO12SA: the flag above is per worker, and each reload builds a new one, so a worker failing on every
+                        // start reloaded the player without end. At most two crash reloads per 5 minutes (rrro0orrr 68.5.48).
+                        const crashNow = Date.now();
+                        while (workerCrashReloads.length > 0 && crashNow - workerCrashReloads[0] > 300000) workerCrashReloads.shift();
+                        if (workerCrashReloads.length >= 2) {
+                            if (crashNow - (workerCrashReloads.gaveUpAt || 0) > 300000) {
+                                workerCrashReloads.gaveUpAt = crashNow;
+                                vaftLog('Le lecteur vidéo plante à chaque démarrage : recharge la page (F5)', 'warn');
+                            }
+                            return;
+                        }
+                        workerCrashReloads.push(crashNow);
+                        vaftLog('[AD DEBUG] IVS WASM worker crashed: ' + errorText + ' — triggering hard reload to recover');
+                        vaftLog('Le lecteur vidéo a planté, rechargement automatique', 'warn');
+                        try { doTwitchPlayerTask(false, true, 'early'); } catch (err) {
+                            vaftLog('[AD DEBUG] Worker crash recovery failed: ' + err.message);
+                        }
+                    };
+                    // MATTEO12SA 38.2.0: an error of Twitch's worker does not mean it died: a field log showed the same worker
+                    // serving playlists after "index out of bounds" (ryanbr 68.5.19, TTV-AB 28.0.2), and the immediate reload
+                    // cut a stream that was playing. The picture is watched for 5 s first: still moving, the stream is left
+                    // alone and the next error is watched again; frozen, or paused, the reload above as before. Off with
+                    // localStorage 'matteo12sa_workerErrorWatch' = 'false' (immediate reload).
+                    let watch = true;
+                    try { watch = localStorage.getItem('matteo12sa_workerErrorWatch') !== 'false'; } catch {}
+                    const video = watch ? getOwnPlayerVideo() : null;
+                    if (!video || video.paused) {
+                        reloadAfterCrash();
                         return;
                     }
-                    workerCrashReloads.push(crashNow);
-                    vaftLog('[AD DEBUG] IVS WASM worker crashed: ' + ((e && e.message) || 'unknown error') + ' — triggering hard reload to recover');
-                    vaftLog('Le lecteur vidéo a planté, rechargement automatique', 'warn');
-                    try { doTwitchPlayerTask(false, true, 'early'); } catch (err) {
-                        vaftLog('[AD DEBUG] Worker crash recovery failed: ' + err.message);
-                    }
+                    const startedAt = video.currentTime;
+                    const erroredAt = Date.now();
+                    vaftLog('[AD DEBUG] Twitch video worker reported an error: ' + errorText + ' — watching the picture for 5 s');
+                    setTimeout(() => {
+                        if ((playerBufferState.lastReloadAt || 0) >= erroredAt) {
+                            vaftLog('[AD DEBUG] The player was reloaded meanwhile — nothing more after the worker error');
+                            return;
+                        }
+                        const now = getOwnPlayerVideo();
+                        if (now && !now.paused && now.currentTime >= startedAt + 2) {
+                            vaftLog('[AD DEBUG] The stream kept playing after the worker error (' + (now.currentTime - startedAt).toFixed(1) + ' s in 5 s) — left alone');
+                            crashed = false;
+                            return;
+                        }
+                        reloadAfterCrash();
+                    }, 5000);
                 });
             }
         };
@@ -685,7 +724,11 @@
                                 // MATTEO12SA: only checked when the cached master has a variant URL to test; fetching undefined
                                 // rejected, and with it the player's master playlist request.
                                 const cachedVariantUrl = streamInfo?.EncodingsM3U8?.match(/^https:.*\.m3u8$/m)?.[0];
-                                if (streamInfo != null && streamInfo.EncodingsM3U8 != null && cachedVariantUrl && (await realFetch(cachedVariantUrl)).status !== 200) {
+                                // MATTEO12SA 38.2.0: 8 s at most, and no answer in that time proves no restart: the stream's state
+                                // is kept (dropped, in the middle of a break, the break was forgotten). Only a real answer other
+                                // than 200 means the cached encodings are dead.
+                                const keptMasterCheck = streamInfo != null && streamInfo.EncodingsM3U8 != null && cachedVariantUrl ? await fetchPlaylistWithin(realFetch, cachedVariantUrl) : null;
+                                if (keptMasterCheck && keptMasterCheck.status !== 200 && !keptMasterCheck.timedOut) {
                                     // The cached encodings are dead (the stream probably restarted)
                                     streamInfo = null;
                                 }
@@ -825,19 +868,38 @@
             return realFetch.apply(this, arguments);
         };
     }
-    function getServerTimeFromM3u8(encodingsM3u8) {
-        if (V2API) {
-            const matches = encodingsM3u8.match(/#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE="([^"]+)"/);
-            return matches && matches.length > 1 ? matches[1] : null;
+    // MATTEO12SA 38.2.0: a playlist request of the engine (backup master, backup playlist, check of a kept master) is cut
+    // after ms (8 s), its body included, and then answers 504, which every caller already treats as a failure. Upstream had no
+    // limit: a request that hung held the player's playlist with it until the browser gave up, minutes later (ryanbr
+    // 68.5.11, xBandaku, TTV-AB; shown by live-faults.cjs).
+    async function fetchPlaylistWithin(realFetch, url, ms = 8000) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), ms);
+        try {
+            const response = await realFetch(url, { signal: controller.signal });
+            const body = await response.text();
+            return new Response(body || null, { status: response.status, statusText: response.statusText });// no body for 204, 304...
+        } catch (err) {
+            if (!err || err.name !== 'AbortError') throw err;
+            vaftLog('[AD DEBUG] No answer in ' + (ms / 1000) + ' s, request given up: ' + String(url).split('?')[0]);
+            const noAnswer = new Response('', { status: 504, statusText: 'No answer (MATTEO12SA)' });
+            noAnswer.timedOut = true;// no answer at all, unlike a 504 from Twitch
+            return noAnswer;
+        } finally {
+            clearTimeout(timer);
         }
-        const matches = encodingsM3u8.match(/SERVER-TIME="([0-9.]+)"/);
+    }
+    // MATTEO12SA 38.2.0: the server time is read in the form the master has, whatever its address. Upstream chose the
+    // form from the address (V2API): the real player's /api/v2/ serves #EXT-X-SESSION-DATA and /api/ #EXT-X-TWITCH-INFO
+    // (both seen on 2 Dec 2026), but a master in the other form would have kept a stale time on every cached answer.
+    // The two forms cannot be confused: the newer one writes SERVER-TIME", the older one SERVER-TIME=".
+    function getServerTimeFromM3u8(encodingsM3u8) {
+        const matches = encodingsM3u8.match(/#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE="([^"]+)"/) || encodingsM3u8.match(/SERVER-TIME="([0-9.]+)"/);
         return matches && matches.length > 1 ? matches[1] : null;
     }
     function replaceServerTimeInM3u8(encodingsM3u8, newServerTime) {
-        if (V2API) {
-            return newServerTime ? encodingsM3u8.replace(/(#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE=")[^"]+(")/, `$1${newServerTime}$2`) : encodingsM3u8;
-        }
-        return newServerTime ? encodingsM3u8.replace(/(SERVER-TIME=")[0-9.]+"/, `SERVER-TIME="${newServerTime}"`) : encodingsM3u8;
+        return newServerTime ? encodingsM3u8.replace(/(#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE=")[^"]+(")/, `$1${newServerTime}$2`)
+            .replace(/(SERVER-TIME=")[0-9.]+"/, `SERVER-TIME="${newServerTime}"`) : encodingsM3u8;
     }
     // MATTEO12SA: client-side ad slots. On a live stream Twitch announces some ads with an
     // #EXT-X-DATERANGE line of CLASS "twitch-maf-ad" (ID first, then CLASS, PLANNED-DURATION and
@@ -889,7 +951,9 @@
             titles.add(title ? title.replace(/\|.*$/, '|…') : '(sans titre)');
         }
         const classes = new Set([...textStr.matchAll(/^#EXT-X-DATERANGE:[^\r\n]*?CLASS="([^"]+)"/gm)].map((m) => m[1])
-            .filter((c) => !KnownNonAdSignifiers.some((s) => s && c.includes(s))));
+            // MATTEO12SA 38.2.0: "timestamp" (the playlist's creation time, in every live playlist) by its exact name: the
+            // list above matches parts of names, and a part this common could hide a new ad class from the report.
+            .filter((c) => c !== 'timestamp' && !KnownNonAdSignifiers.some((s) => s && c.includes(s))));
         const clue = 'la playlist de ' + streamInfo.ChannelName + ' a des segments qui ne sont pas du direct, sans annonce de pub connue du script (titres : ' +
             [...titles].slice(0, 5).join(', ') + ' ; annonces inconnues : ' + ([...classes].join(', ') || 'aucune') + ')';
         vaftLog('[AD DEBUG] Missed-ad alarm: ' + clue);
@@ -1127,6 +1191,12 @@
             for (let i = 0; i < lines.length; i++) {
                 // No low latency during ads (otherwise it's possible for the player to prefetch and display ad segments)
                 if (lines[i].startsWith('#EXT-X-TWITCH-PREFETCH:') || lines[i].startsWith('#EXT-X-PRELOAD-HINT:')) {
+                    lines[i] = '';
+                }
+                // MATTEO12SA 38.2.0: the ad's own lines go too, the stitched-ad DATERANGE (with its verification beacons) and
+                // its quartile lines: with them the player shows Twitch's ad message over the blank video (Purple F-20,
+                // ryanbr 68.5.49). Read by class, ID first as Twitch writes them; detection reads the playlist as received.
+                if (RemoveBlankedAdMarkers && lines[i].startsWith('#EXT-X-DATERANGE:') && /CLASS="(?:twitch-stitched-ad|twitch-ad-quartile)"/.test(lines[i])) {
                     lines[i] = '';
                 }
             }
@@ -1551,7 +1621,7 @@
                                 const urlInfo = new URL('https://usher.ttvnw.net/api/' + (V2API ? 'v2/' : '') + 'channel/hls/' + streamInfo.ChannelName + '.m3u8' + streamInfo.UsherParams);
                                 urlInfo.searchParams.set('sig', spat.signature);
                                 urlInfo.searchParams.set('token', spat.value);
-                                const encodingsM3u8Response = await realFetch(urlInfo.href);
+                                const encodingsM3u8Response = await fetchPlaylistWithin(realFetch, urlInfo.href);// MATTEO12SA 38.2.0: 8 s at most
                                 if (encodingsM3u8Response.status === 200) {
                                     encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType] = await encodingsM3u8Response.text();
                                     streamInfo.BackupSessionStartedAt[playerType] = Date.now();// MATTEO12SA: a new session
@@ -1586,7 +1656,7 @@
                     if (encodingsM3u8) {
                         try {
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution);
-                            const streamM3u8Response = await realFetch(streamM3u8Url);
+                            const streamM3u8Response = await fetchPlaylistWithin(realFetch, streamM3u8Url);// MATTEO12SA 38.2.0: 8 s at most
                             if (streamM3u8Response.status == 200) {
                                 const m3u8Text = await streamM3u8Response.text();
                                 if (m3u8Text) {
@@ -1809,9 +1879,32 @@
             if (!streamInfo.PendingAdEndAt) {
                 streamInfo.PendingAdEndAt = Date.now();
             }
-            streamInfo.CleanPlaylistCount++;
+            // MATTEO12SA 38.2.0: an ad's marker leaves the playlist with its first segment, so its last segments can still
+            // be listed with no marker (ryanbr 68.5.66, from a capture of 2 Dec 2026). Such a poll is not clean: its
+            // segments that are not live get the blank video, it does not count toward the end of the break, which the 12 s
+            // limit below still bounds, and its segments announced ahead are dropped as during the ad (they are the ad's
+            // too when it outlasts the playlist).
+            const pollLines = textStr.split(/\r?\n/);
+            const heldAt = Date.now();
+            let heldAdSegments = 0;
+            for (let i = 0; i < pollLines.length - 1; i++) {
+                if (!pollLines[i].startsWith('#EXTINF') || pollLines[i].includes(',live')) continue;
+                const segmentUrl = pollLines[i + 1].trim();
+                if (segmentUrl && !segmentUrl.startsWith('#')) {
+                    AdSegmentCache.set(segmentUrl, heldAt);
+                    heldAdSegments++;
+                }
+            }
+            if (heldAdSegments > 0) {
+                vaftLog('[AD DEBUG] ' + heldAdSegments + ' ad segment(s) still listed after the ad marker left — blanked, not a clean poll');
+                textStr = pollLines.filter((line) => !line.startsWith('#EXT-X-TWITCH-PREFETCH:') && !line.startsWith('#EXT-X-PRELOAD-HINT:')).join('\n');
+            } else {
+                streamInfo.CleanPlaylistCount++;
+            }
             // Check if the current playlist has live segments — if not, backup stream is dead
-            const hasLiveSegments = textStr.includes(',live');
+            // MATTEO12SA 38.2.0: not when the segments it lists are the leftovers of an ad (above): that is no dead stream,
+            // and ending the break there would hand the next polls to the player as live.
+            const hasLiveSegments = textStr.includes(',live') || heldAdSegments > 0;
             // Independent slow-path max-wait escalation — ends the visible ad cycle even when
             // marker bouncing keeps CleanPlaylistCount below threshold. Without this, the player
             // could be wedged on backup indefinitely on channels where Twitch flips markers
@@ -1843,6 +1936,9 @@
                     vaftLog('[AD DEBUG] Ad break stats: ' + streamInfo.TotalAllStrippedPolls + ' all-stripped polls, freeze duration: ' + wallClockFreeze + reloadInfo);
                 }
                 const hadStrippedSegments = streamInfo.NumStrippedAdSegments > 0;
+                // MATTEO12SA 38.2.0: read before the teardown below resets it; read after, the clean-rescue test further
+                // down always saw 0 and could skip the end-of-break flush after several short freezes (ryanbr 68.5.52).
+                const totalAllStrippedPolls = streamInfo.TotalAllStrippedPolls || 0;
                 // Only count toward false-positive guard if the m3u8 lacked high-confidence ad markers.
                 // Confirmed ads (with X-TV-TWITCH-AD-AD-SESSION-ID etc.) that produce 0 strips are real ads
                 // we successfully avoided via clean backup — not false positives.
@@ -1921,7 +2017,7 @@
                 // — reloading just to return to the canonical player type causes an unnecessary
                 // ~1-2s loading circle.
                 const cycleRescuedCleanly = streamInfo.CycleRescuedThisBreak &&
-                    (streamInfo.TotalAllStrippedPolls || 0) <= 2 &&
+                    totalAllStrippedPolls <= 2 &&// MATTEO12SA 38.2.0
                     (streamInfo.EarlyReloadCount || 0) === 0;
                 if (cycleRescuedCleanly) {
                     vaftLog('[AD DEBUG] Cycle rescue handled the break cleanly — skipping end-of-break reload');
@@ -2211,6 +2307,7 @@
             if (!deadPlayerState.since) deadPlayerState.since = now;
             const deadFor = now - deadPlayerState.since;
             if (code ? deadFor < 2000 : (deadFor < 8000 || sinceReload < 15000)) return;
+            if (skipRepairOffline()) return;// MATTEO12SA 38.2.0: kept for when the network is back
             const recoveries = deadPlayerState.recoveries;
             while (recoveries.length > 0 && now - recoveries[0] > 600000) recoveries.shift();
             if (recoveries.length > 0 && now - recoveries[recoveries.length - 1] < 15000) return;
@@ -2274,13 +2371,12 @@
                 unhookedWorkerState.firstSeenAt = Date.now();
                 return;
             }
-            if (Date.now() - unhookedWorkerState.firstSeenAt < 5000) return;
+            if (Date.now() - unhookedWorkerState.firstSeenAt < 5000 || unhookedWorkerState.gaveUp) return;
+            if (skipRepairOffline()) return;// MATTEO12SA 38.2.0: no attempt spent offline, the page reload included
             if (unhookedWorkerState.reloads >= 1) {
-                if (!unhookedWorkerState.gaveUp) {
-                    unhookedWorkerState.gaveUp = true;
-                    const skipped = tryUnhookedPageReload();
-                    if (skipped) vaftLog('Le blocage n\'est pas actif sur cette page (' + skipped + '). Recharge la page pour l\'activer.', 'warn');
-                }
+                unhookedWorkerState.gaveUp = true;
+                const skipped = tryUnhookedPageReload();
+                if (skipped) vaftLog('Le blocage n\'est pas actif sur cette page (' + skipped + '). Recharge la page pour l\'activer.', 'warn');
                 return;
             }
             unhookedWorkerState.reloads++;
@@ -2404,7 +2500,7 @@
                         // quality-change states.
                         const positionFrozen = (playerBufferState.position == position) &&
                             (playerBufferState.videoCurrentTime === undefined || playerBufferState.videoCurrentTime === videoCurrentTime);
-                        if (playerNotActivelyPlaying) {
+                        if (playerNotActivelyPlaying || isOfflineNow()) {// MATTEO12SA 38.2.0: offline, a stall is the network's
                             // Skip — neither increment nor reset, just hold state.
                         } else if (playerBufferState.hasStreamStarted &&
                             // Tighten to AND: a real stall is BOTH frozen position AND a draining buffer.
@@ -2556,7 +2652,7 @@
                                     // Wedge evidence — playhead advanced but ~no new frames.
                                     playerBufferState.wedgeHealthy = 0;
                                     playerBufferState.wedgeEvidence = (playerBufferState.wedgeEvidence || 0) + 1;
-                                    if (playerBufferState.wedgeEvidence >= 6) {
+                                    if (playerBufferState.wedgeEvidence >= 6 && !isOfflineNow()) {// MATTEO12SA 38.2.0: acted on once back online
                                         playerBufferState.wedgeEvidence = 0;
                                         playerBufferState.wedgeActions = (playerBufferState.wedgeActions || 0) + 1;
                                         const wedgeReload = playerBufferState.wedgeActions >= 2;// nudge first, reload if it recurs
@@ -2609,7 +2705,7 @@
                     // this, an early-reload in flight can trigger a redundant loading-circle reload.
                     const recentReload = playerBufferState.lastReloadAt && (Date.now() - playerBufferState.lastReloadAt) < stallReloadCooldown;
                     // MATTEO12SA: not while every backup type carries ads: a reload would only start another preroll.
-                    if (isStalled && cooldownExpired && !recentReload && playerBufferState.hasHadData && !playerBufferState.allBackupsAdLaden) {
+                    if (isStalled && cooldownExpired && !recentReload && playerBufferState.hasHadData && !playerBufferState.allBackupsAdLaden && !isOfflineNow()) {// MATTEO12SA 38.2.0: offline, the stall is the network's
                         if (!playerBufferState.adStallStartAt) {
                             playerBufferState.adStallStartAt = Date.now();
                         } else if ((Date.now() - playerBufferState.adStallStartAt) > 3000) {
@@ -2876,8 +2972,27 @@
     const iosSoftReload = isAppleTouchDevice && (function() {
         try { return localStorage.getItem('twitchAdSolutions_iosSoftReload') !== 'false'; } catch { return true; }
     })();
+    // MATTEO12SA 38.2.0: no repair while the computer is offline (ryanbr 68.5.9, TTV-AB): a stalled or broken player is then
+    // the network's doing, and a reload only rebuilds a player that cannot load either. The checks that asked for it
+    // ask again once back online. Off with localStorage 'matteo12sa_offlineNoRepair' = 'false'.
+    // The checks that count their attempts (dead player, worker error, script started late) ask before counting, so an
+    // attempt is never spent offline.
+    let offlineSkipLoggedAt = 0;
+    function isOfflineNow() {
+        if (navigator.onLine !== false) return false;
+        try { return localStorage.getItem('matteo12sa_offlineNoRepair') !== 'false'; } catch { return true; }
+    }
+    function skipRepairOffline() {
+        if (!isOfflineNow()) return false;
+        if (Date.now() - offlineSkipLoggedAt > 60000) {
+            offlineSkipLoggedAt = Date.now();
+            vaftLog('Ordinateur hors connexion : pas de rechargement du lecteur', 'warn');
+        }
+        return true;
+    }
     // Pause/play or fully reload the Twitch player, preserving quality/volume settings
     function doTwitchPlayerTask(isPausePlay, isReload, reloadKind) {
+        if (isReload && skipRepairOffline()) return;// MATTEO12SA 38.2.0
         const playerAndState = getPlayerAndState();
         if (!playerAndState) {
             vaftLog('Could not find react root');
@@ -3240,28 +3355,41 @@
         let hasLoggedHeaders = false;
         const realFetch = window.fetch;
         window.realFetch = realFetch;
+        // MATTEO12SA 38.2.0: Twitch's GraphQL is recognised by its exact origin. Upstream read any address containing "gql",
+        // so a GraphQL request of another service on the page gave its identifiers to the backup token requests, which
+        // Twitch then refused (ryanbr 68.5.29/30, from xBandaku; shown by page-player.cjs).
+        const isTwitchGqlUrl = href => {
+            try { return new URL(href, location.href).origin === 'https://gql.twitch.tv'; } catch { return false; }
+        };
         window.fetch = maskAsNative(function(url, init) {
-            if (typeof url === 'string') {
-                if (url.includes('gql') && init && init.headers) {// MATTEO12SA: a call without headers has nothing to read or rewrite
-                    let deviceId = init.headers['X-Device-Id'];
-                    if (typeof deviceId !== 'string') {
-                        deviceId = init.headers['Device-ID'];
-                    }
+            // MATTEO12SA 38.2.0: the address as a string or a URL object, the headers as a plain object or a Headers object.
+            const href = typeof url === 'string' ? url : (url instanceof URL ? url.href : '');
+            if (href) {
+                if (href.includes('gql') && isTwitchGqlUrl(href) && init && init.headers) {// MATTEO12SA: a call without headers has nothing to read or rewrite
+                    const headers = init.headers;
+                    const get = headers instanceof Headers ? name => headers.get(name) : name => headers[name];
+                    const header = name => {
+                        const value = get(name);
+                        return typeof value === 'string' ? value : undefined;
+                    };
+                    const deviceId = header('X-Device-Id') ?? header('Device-ID');
                     if (typeof deviceId === 'string' && GQLDeviceID != deviceId) {
                         GQLDeviceID = deviceId;
                         postTwitchWorkerMessage('UpdateDeviceId', GQLDeviceID);
                     }
-                    if (typeof init.headers['Client-Version'] === 'string' && init.headers['Client-Version'] !== ClientVersion) {
-                        postTwitchWorkerMessage('UpdateClientVersion', ClientVersion = init.headers['Client-Version']);
+                    const clientVersion = header('Client-Version'), clientSession = header('Client-Session-Id');
+                    const clientIntegrity = header('Client-Integrity'), authorization = header('Authorization');
+                    if (clientVersion !== undefined && clientVersion !== ClientVersion) {
+                        postTwitchWorkerMessage('UpdateClientVersion', ClientVersion = clientVersion);
                     }
-                    if (typeof init.headers['Client-Session-Id'] === 'string' && init.headers['Client-Session-Id'] !== ClientSession) {
-                        postTwitchWorkerMessage('UpdateClientSession', ClientSession = init.headers['Client-Session-Id']);
+                    if (clientSession !== undefined && clientSession !== ClientSession) {
+                        postTwitchWorkerMessage('UpdateClientSession', ClientSession = clientSession);
                     }
-                    if (typeof init.headers['Client-Integrity'] === 'string' && init.headers['Client-Integrity'] !== ClientIntegrityHeader) {
-                        postTwitchWorkerMessage('UpdateClientIntegrityHeader', ClientIntegrityHeader = init.headers['Client-Integrity']);
+                    if (clientIntegrity !== undefined && clientIntegrity !== ClientIntegrityHeader) {
+                        postTwitchWorkerMessage('UpdateClientIntegrityHeader', ClientIntegrityHeader = clientIntegrity);
                     }
-                    if (typeof init.headers['Authorization'] === 'string' && init.headers['Authorization'] !== AuthorizationHeader) {
-                        postTwitchWorkerMessage('UpdateAuthorizationHeader', AuthorizationHeader = init.headers['Authorization']);
+                    if (authorization !== undefined && authorization !== AuthorizationHeader) {
+                        postTwitchWorkerMessage('UpdateAuthorizationHeader', AuthorizationHeader = authorization);
                     }
                     if (!hasLoggedHeaders && GQLDeviceID && AuthorizationHeader) {
                         hasLoggedHeaders = true;
@@ -3311,6 +3439,27 @@
         // Sync'd with TTV-AB v6.5.0.
         // MATTEO12SA: since 38.0.6 the page is reported visible to Twitch again (keepPageVisibleForTwitch), without
         // swallowing any event; this handler and the rest of the engine read the real state through isPageHidden().
+        // MATTEO12SA 38.2.0: a pause the viewer makes while the tab is hidden comes from the browser's media controls (media
+        // keys, the toolbar's media button, the lock screen), since a hidden tab gets no key. Twitch registers no Media
+        // Session action (seen on 2 Dec 2026: metadata only), so the browser paused the video itself, unseen, and the
+        // return to the tab played it again. The script now handles pause and play from those controls, as the browser
+        // would, and counts them as the viewer's input on the player (lastUserInputAt), so the pause that follows is the
+        // viewer's (userPausedByInput), which the return to the tab leaves, as the dead-player check does. A handler
+        // Twitch would register later counts the same way. Off with localStorage 'matteo12sa_holdMediaKeyPause' = 'false'.
+        try {
+            if (typeof MediaSession !== 'undefined' && navigator.mediaSession && localStorage.getItem('matteo12sa_holdMediaKeyPause') !== 'false') {
+                const setActionHandler = MediaSession.prototype.setActionHandler;
+                MediaSession.prototype.setActionHandler = maskAsNative(function(action, handler) {
+                    const counted = typeof handler === 'function' ? function() {
+                        playerBufferState.lastUserInputAt = Date.now();
+                        return handler.apply(this, arguments);
+                    } : handler;
+                    return setActionHandler.call(this, action, counted);
+                }, 'setActionHandler');
+                navigator.mediaSession.setActionHandler('pause', () => getOwnPlayerVideo()?.pause());
+                navigator.mediaSession.setActionHandler('play', () => getOwnPlayerVideo()?.play()?.catch?.(() => {}));
+            }
+        } catch {}
         let wasVideoPlaying = true;
         const visibilityChange = () => {
             const video = getPlayerVideoElement();// MATTEO12SA: the player's own video
@@ -3323,6 +3472,10 @@
                 playerBufferState.hasStreamStarted = true;
             }
             if (playerBufferState.isLive && wasVideoPlaying && !video.ended && video.paused) {// MATTEO12SA: live only; a paused VOD is left alone
+                if (playerBufferState.userPausedByInput) {// MATTEO12SA 38.2.0: the viewer's pause (media controls while hidden)
+                    vaftLog('[AD DEBUG] Tab visible again: the viewer paused the player while it was hidden — left paused');
+                    return;
+                }
                 video.play()?.catch?.(() => {});
             }
         };
@@ -3434,6 +3587,10 @@
         if (localStorage.getItem('matteo12sa_untrackedReload') === 'false') {
             UntrackedReload = false;
             vaftLog('[AD DEBUG] Untracked-playlist reload disabled via localStorage');
+        }
+        if (localStorage.getItem('matteo12sa_removeBlankedAdMarkers') === 'false') {// MATTEO12SA 38.2.0
+            RemoveBlankedAdMarkers = false;
+            vaftLog('[AD DEBUG] Ad markers kept on blanked playlists via localStorage — Twitch may show its ad message');
         }
         const lsDisablePostBreakWedge = localStorage.getItem('twitchAdSolutions_disablePostBreakWedge');
         if (lsDisablePostBreakWedge === 'true') {

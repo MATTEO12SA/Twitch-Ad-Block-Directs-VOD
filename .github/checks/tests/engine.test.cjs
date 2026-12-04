@@ -9,7 +9,7 @@ const crypto = require('node:crypto');
 const vm = require('node:vm');
 const { legacySource, isMutant } = require('./helpers.cjs');
 // A top-level function of the live engine (4-space indent), as written in the script.
-const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '\\([^)]*\\) \\{\\n[\\s\\S]*?\\n    \\}\\n'))?.[0];
+const grab = name => legacySource.match(new RegExp('\\n    (?:async )?function ' + name + '\\([^)]*\\) \\{\\n[\\s\\S]*?\\n    \\}\\n'))?.[0];
 
 // 38.0.0: the live engine is vaft 68.5.7 from ryanbr/TwitchAdSolutions, file vaft/vaft.user.js at commit
 // 74f1248f22a61fcbb559882f93cb60ca25b414e8 (git blob c80fb54fb3bedc72d0b2d0cf8ad3e90607fa6744). Its body after
@@ -73,11 +73,25 @@ const grab = name => legacySource.match(new RegExp('\\n    function ' + name + '
 //      window.reloadTwitchPlayer and window.allSegmentsAreAdSegments, with comments and log lines that named them;
 //  16. 38.1.2: a backup search that ends after its break (a later poll ended it meanwhile) blanks the ads of its old
 //      playlist on a copy of the stream's state and returns: it no longer leaves the stripping flag on after the break
-//      nor asks a second reload (found by live-faults.cjs).
+//      nor asks a second reload (found by live-faults.cjs);
+//  17. 38.2.0, phase 2 (each shown by a test that failed on 38.1.2): during a break, a clean-looking poll that still lists
+//      segments not titled "live" (an ad whose marker left with its first segment, ryanbr 68.5.66) has them blanked, its
+//      segments announced ahead dropped, does not count toward the break end and is not taken for a dead stream; the teardown counter TotalAllStrippedPolls is read before its reset (ryanbr
+//      68.5.52); the backup master, the backup playlist and the check of a kept master are cut after 8 s and answer 504
+//      (fetchPlaylistWithin; ryanbr 68.5.11), and a kept master that gets no answer is kept, its stream's state with it;
+//      the server time is read in either master form whatever the address; on a
+//      blanked playlist the stitched-ad and quartile DATERANGE lines are removed (RemoveBlankedAdMarkers, Purple F-20);
+//      the missed-ad alarm knows the "timestamp" class by its exact name; the page fetch hook reads Twitch's GraphQL by its
+//      exact origin, from a string or a URL, with headers as an object or a Headers object (ryanbr 68.5.29/30); an error
+//      of Twitch's worker is acted on only if the picture has not moved in 5 s (ryanbr 68.5.19, TTV-AB 28.0.2); the
+//      browser's media controls are handled by the script, and a pause they make while the tab is hidden is not undone
+//      on return, as a pause from the viewer's input (Twitch registers no Media Session action); no player or page reload
+//      while the computer is offline, and no attempt of a counted repair spent (ryanbr 68.5.9). Switches: localStorage
+//      matteo12sa_removeBlankedAdMarkers, matteo12sa_workerErrorWatch, matteo12sa_holdMediaKeyPause, matteo12sa_offlineNoRepair.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        'e2503c4f318445c7d28ba984fa428545af28103ac390491f4571b5281c9fafd5');
+        'e716ff3a3a87a21dfc1cf41e029ef2c29dcbf3c0bdda333f8374f1a7fb29a415');
     // No direct console call is left in the engine: every line goes through vaftLog and carries the MATTEO12SA tag.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     // Test overhaul (Dec 2026): no other line of this test reads the code's text. The fingerprint above already changes
@@ -149,7 +163,7 @@ test('late start: an unhooked live worker gets one player reload, then one guard
         const events = [];
         const stores = { local: {}, session: {} };
         const storage = bag => ({ getItem: k => (k in bag ? bag[k] : null), setItem: (k, v) => { bag[k] = String(v); } });
-        const state = { now: 1000000, hidden: false };
+        const state = { now: 1000000, hidden: false, offline: false };
         const context = vm.createContext({
             hookedTwitchWorkers: new WeakSet(), playerBufferState: { userPauseIntent: false },
             document: { pictureInPictureElement: null }, isPageHidden: () => state.hidden,
@@ -157,6 +171,7 @@ test('late start: an unhooked live worker gets one player reload, then one guard
             location: { reload: () => events.push('page-reload') },
             vaftLog: (text, level) => { if (level) events.push(level + ': ' + text); },
             doTwitchPlayerTask: (...args) => events.push('player-reload ' + args.join(',')),
+            skipRepairOffline: () => state.offline, isOfflineNow: () => state.offline,// 38.2.0 (A4)
             Date: { now: () => state.now }, parseInt, Math, String
         });
         vm.runInContext(block.replace(/\n    \/\/ Poll the player state$/, ''), context);
@@ -185,6 +200,19 @@ test('late start: an unhooked live worker gets one player reload, then one guard
     assert.equal(late.events[3], 'page-reload');
     late.state.now += 60000; late.check(stranger); late.check(stranger);
     assert.equal(late.events.length, 4);
+
+    // 38.2.0 (A4): offline, neither reload is spent; the page reload comes once the network is back.
+    const offline = make(); const w4 = worker();
+    offline.state.offline = true;
+    offline.check(w4); offline.state.now += 6000; offline.check(w4);
+    assert.deepEqual(offline.events, [], 'nothing while offline');
+    offline.state.offline = false;
+    offline.check(w4);
+    assert.equal(offline.events.at(-1), 'player-reload false,true,worker-recovery');
+    offline.state.now += 6000; offline.state.offline = true; offline.check(w4); offline.check(w4);
+    assert.ok(!offline.events.some(e => e === 'page-reload' || /Recharge la page pour l'activer/.test(e)), 'the page reload is not given up offline: ' + offline.events.join(' | '));
+    offline.state.offline = false; offline.check(w4);
+    assert.equal(offline.events.at(-1), 'page-reload', 'the page reload once back online');
 
     // The page reload is refused when this tab was reloaded less than 10 minutes ago, and says so once.
     const guarded = make(); const w2 = worker();
@@ -289,6 +317,7 @@ test('dead player: error screen or empty video after our reload gets an error-re
             },
             location: { get pathname() { return page.path; } },
             playerBufferState,
+            skipRepairOffline: () => false,// 38.2.0: online here; offline is in page-player.cjs (A4)
             isPageHidden: () => page.hidden,
             get pageReportedVisible() { return page.reported; },
             vaftLog: (text, level) => { if (level) events.push(level + ': ' + text); },
@@ -507,18 +536,22 @@ test('missed-ad alarm: segments that are not live, with no known ad marker, are 
     vm.runInContext(fn, context);
     const report = (text, info) => vm.runInContext('reportUnmarkedAdSegments', context)(text, info);
     // Shape of a real live playlist (measured on 30 Nov 2026: 999 segments out of 999 titled "live").
-    const live = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:5', '#EXT-X-DATERANGE:ID="s",CLASS="twitch-stream-source",START-DATE="x"',
+    // 38.2.0: with Twitch's "timestamp" line (the playlist's creation time), which is no ad marker (backlog A39).
+    const live = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:5', '#EXT-X-DATERANGE:ID="playlist-creation-1",CLASS="timestamp",START-DATE="x",END-ON-NEXT=YES',
+        '#EXT-X-DATERANGE:ID="s",CLASS="twitch-stream-source",START-DATE="x"',
         '#EXTINF:2.000,live', 'https://cdn.example/a.ts', '#EXTINF:2.002,live', 'https://cdn.example/b.ts'].join('\n');
     const info = { ChannelName: 'somechannel' };
     report(live, info);
     report(live.replace(/\n/g, '\r\n'), info);
     assert.deepEqual(posted, [], 'a normal live playlist, LF or CRLF, says nothing');
-    const unmarked = live + '\n#EXT-X-DATERANGE:ID="new",CLASS="twitch-new-ad-kind",START-DATE="y"\n#EXTINF:2.000,Amazon|123|abc\nhttps://cdn.example/c.ts\n#EXTINF:2.000,\nhttps://cdn.example/d.ts';
+    // A new class whose name merely contains "timestamp" is still named: only the exact "timestamp" is known.
+    const unmarked = live + '\n#EXT-X-DATERANGE:ID="new",CLASS="twitch-new-ad-kind",START-DATE="y"\n#EXT-X-DATERANGE:ID="n2",CLASS="ad-timestamp",START-DATE="y"' +
+        '\n#EXTINF:2.000,Amazon|123|abc\nhttps://cdn.example/c.ts\n#EXTINF:2.000,\nhttps://cdn.example/d.ts';
     report(unmarked, info);
     assert.equal(posted.length, 1);
     assert.equal(posted[0].key, 'MissedAdAlarm');
-    // The clue: what is not live, and only the markers the script does not know (the new one), not the usual ones.
-    assert.equal(posted[0].clue, 'la playlist de somechannel a des segments qui ne sont pas du direct, sans annonce de pub connue du script (titres : Amazon|…, (sans titre) ; annonces inconnues : twitch-new-ad-kind)');
+    // The clue: what is not live, and only the markers the script does not know (the new ones), not the usual ones.
+    assert.equal(posted[0].clue, 'la playlist de somechannel a des segments qui ne sont pas du direct, sans annonce de pub connue du script (titres : Amazon|…, (sans titre) ; annonces inconnues : twitch-new-ad-kind, ad-timestamp)');
     assert.doesNotMatch(posted[0].clue, /123|abc/, 'the rest of a title (identifiers) is not sent');
     // At most once a minute per stream.
     clock.now += 30000; report(unmarked, info); assert.equal(posted.length, 1);
@@ -637,4 +670,19 @@ test('untracked playlists: ads get a reload, at most one per 30 s and two per 10
     assert.equal(allow(t + 100000), false);
     assert.equal(logs.length, 3, 'the warning is not repeated');
     assert.equal(allow(t + 692000), true, 'ten minutes later, a reload again');
+});
+// 38.2.0 (A43): the end of a break resets its counters in one run of lines, then decides the end-of-break reload. A counter
+// read after that run always reads its reset value: TotalAllStrippedPolls did, so the clean-rescue test let several short
+// freezes skip the flush (ryanbr 68.5.52). The check covers the whole class, not that one field.
+test('end of a break: no counter is read after the teardown has reset it', () => {
+    const body = grab('processM3U8');
+    assert.ok(body, 'processM3U8 found');
+    const start = body.indexOf('streamInfo.IsShowingAd = false;\n');
+    const runEnd = body.indexOf('// No segments were stripped', start);
+    const end = body.indexOf('}// end else (non-CSAI path)', runEnd);
+    assert.ok(start > 0 && runEnd > start && end > runEnd, 'the teardown run and the reload decision are found');
+    const reset = new Set([...body.slice(start, runEnd).matchAll(/streamInfo\.(\w+) = (?:0|false|null|\[\]|undefined|Object\.create\(null\));/g)].map(m => m[1]));
+    assert.ok(reset.size >= 20 && reset.has('TotalAllStrippedPolls'), 'the teardown resets its counters: ' + [...reset].join(', '));
+    const readAfter = [...body.slice(runEnd, end).matchAll(/streamInfo\.(\w+)(?!\s*=[^=])/g)].map(m => m[1]).filter(name => reset.has(name));
+    assert.deepEqual([...new Set(readAfter)], [], 'read after their reset');
 });

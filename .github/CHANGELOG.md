@@ -1,5 +1,23 @@
 # Journal des versions
 
+## 38.2.0 — 3 décembre 2026
+
+Première version de la phase 2 : dix corrections et protections, chacune prouvée par un test qui échouait sur la 38.1.2. Plusieurs viennent des corrections publiées par ryanbr, xBandaku, rrro0orrr et TTV-AB (licence MIT pour les reprises de code), comparées une à une à ce script.
+
+- **Fin de pub plus propre :**
+  - Le problème : à la fin d'une pub, Twitch retire l'annonce de la pub de la playlist avant ses derniers morceaux de vidéo (vu sur une vraie capture). Le script croyait alors la pub finie, et ces morceaux pouvaient arriver au lecteur : jusqu'à 2 à 4 secondes de pub à la fin, si le flux de secours avait un peu de retard.
+  - La correction : tant que la playlist liste des morceaux qui ne sont pas du direct, ils sont remplacés par la vidéo vide, et la pub n'est pas déclarée finie (12 secondes au plus, comme avant).
+- **Le message de pub de Twitch n'apparaît plus** quand le script remplace les morceaux de pub par une vidéo vide (quand tous les flux de secours ont des pubs) : les lignes qui annoncent la pub sont retirées elles aussi. Pour les garder : `localStorage.setItem('matteo12sa_removeBlankedAdMarkers', 'false')`.
+- **Le recalage du son et de l'image après une pub** n'est plus sauté par erreur après plusieurs petits gels : un compteur était remis à zéro avant d'être lu.
+- **Un serveur de Twitch qui ne répond pas ne bloque plus le lecteur :** les demandes de flux de secours sont abandonnées au bout de 8 secondes, et le type suivant prend le relais. Avant, le lecteur pouvait attendre plusieurs minutes. Un serveur lent n'est jamais pris pour un direct qui a redémarré : le script garde ce qu'il sait de la pub en cours.
+- **Erreur du moteur vidéo de Twitch :** quand il signale une erreur mais continue de lire, la vidéo n'est plus rechargée (une coupure pour rien). Le script regarde l'image pendant 5 secondes : si elle avance, il ne fait rien ; si elle est figée, il recharge comme avant. Pour recharger tout de suite : `localStorage.setItem('matteo12sa_workerErrorWatch', 'false')`.
+- **Pause faite onglet caché :** une pause faite avec les touches multimédias, le bouton multimédia du navigateur ou l'écran verrouillé, pendant que l'onglet est caché, n'est plus annulée au retour sur l'onglet. Le script prend en charge ces commandes, que Twitch n'utilise pas. Une pause venue de Twitch reste relancée au retour, comme avant. Pour revenir à l'ancien comportement : `localStorage.setItem('matteo12sa_holdMediaKeyPause', 'false')`.
+- **Hors connexion :** le script ne recharge plus le lecteur pendant que l'ordinateur est hors connexion (ça ne peut pas marcher), et ses essais restent disponibles pour le retour du réseau. Pour l'ancien comportement : `localStorage.setItem('matteo12sa_offlineNoRepair', 'false')`.
+- **Petites préventions :**
+  - les identifiants vus sur une requête d'un autre service que Twitch ne servent plus à demander les flux de secours (seule l'adresse exacte de Twitch compte) ;
+  - l'heure du serveur de Twitch est lue dans les deux formats de sa playlist principale, quelle que soit l'adresse ;
+  - l'alarme « pub ratée » ne cite plus la ligne normale `timestamp` parmi les annonces inconnues.
+
 ## 38.1.2 — 1er décembre 2026
 
 Une seule correction, trouvée par la nouvelle batterie de tests.

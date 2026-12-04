@@ -2,7 +2,8 @@
 
 // The live engine when Twitch misbehaves, end to end in a real browser against the fake Twitch (fake-twitch.cjs): a
 // token refused, empty or slow, a backup stream missing, polls that overlap a slow backup search, a break that ends
-// while a search is still running, a preroll whose playlist opens with ads, fMP4 and HEVC channels, a broken answer.
+// while a search is still running, the end of an ad still listed after its marker has left, a preroll whose playlist
+// opens with ads, fMP4 and HEVC channels, a broken answer.
 // What must hold every time: the player gets an answer quickly, no ad segment reaches it, and nothing throws.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -86,6 +87,22 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             } finally { await fake.close(); }
         });
 
+        // A1 (38.2.0): the backup requests to usher and to the playlist server had no time limit (the browser gives up after
+        // minutes): one that hung held the player's playlist with it.
+        for (const [part, what] of [['hangUsher', 'master'], ['hangMedia', 'media']]) {
+            await t.test(`a backup ${what} playlist that does not answer for the first backup type: given up after 8 s, the next type carries the break`, async () => {
+                const fake = await open();
+                try {
+                    fake.twitch.state.fail[part] = 'site';
+                    fake.twitch.state.mainAds = true;
+                    const during = await timedPoll(fake, 12000);
+                    assert.ok(allLive(during.text), 'a clean backup reaches the player:\n' + during.text);
+                    await noAdReachesThePlayer(fake, during.text, 'backup ' + what + ' playlist that does not answer');
+                    assert.ok(fake.twitch.state.gql.includes('popout'), 'the next backup type was asked: ' + fake.twitch.state.gql.join());
+                } finally { await fake.close(); }
+            });
+        }
+
         await t.test('polls that overlap a slow backup search all get a playlist without ads', async () => {
             const fake = await open();
             try {
@@ -126,6 +143,30 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 // Whatever the late search gave the player, no ad segment of it is played.
                 const late = await fake.page.evaluate(() => window.__fixture.messages.filter(m => m && m.key === 'fixture-playlist' && m.text.includes('/ad-')).map(m => m.text));
                 for (const text of late) await noAdReachesThePlayer(fake, text, 'late search');
+            } finally { await fake.close(); }
+        });
+
+        // A41 (38.2.0): an ad's marker leaves the playlist with its first segment, so its last segments can still be
+        // listed with no marker (ryanbr's capture of 2 Dec 2026, his 68.5.66). Read as clean, they went to the player
+        // as they are, and three such polls ended the break.
+        await t.test('the end of an ad still listed after its marker has left: its segments are blanked, and those polls do not end the break', async () => {
+            const fake = await open();
+            try {
+                fake.twitch.state.mainAds = true;
+                assert.ok(allLive((await timedPoll(fake, 6000)).text), 'the break is carried by a clean backup');
+                fake.twitch.state.mainAds = false;
+                const from = await fake.messageCount();
+                // First an ad longer than the playlist (every listed segment a leftover, none live), then its end.
+                for (let i = 1; i <= 3; i++) {
+                    fake.twitch.state.heldAds = i === 1 ? 'all' : true;
+                    const tail = await timedPoll(fake, 6000);
+                    assert.ok(segments(tail.text).some(s => s.includes('/ad-')), 'the poll lists the end of the ad:\n' + tail.text);
+                    await noAdReachesThePlayer(fake, tail.text, 'end of an ad without its marker, poll ' + i);
+                }
+                const sent = await fake.messages(from);
+                assert.ok(!sent.some(m => m.key === 'ReloadPlayer' || (m.key === 'UpdateAdBlockBanner' && m.hasAds === false)), 'the break is still on: ' + JSON.stringify(sent));
+                fake.twitch.state.heldAds = false;
+                assert.notEqual(await fake.pollUntilBreakEnds(), null, 'the break ends once the ad has left the playlist');
             } finally { await fake.close(); }
         });
 
@@ -183,20 +224,21 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
         // Twitch's two master addresses, each with its form (both observed on 2 Dec 2026): /api/v2/channel/hls/, the real
         // player's (one #EXT-X-SESSION-DATA line per field, no #EXT-X-MEDIA group), and the older /api/channel/hls/ (one
         // #EXT-X-TWITCH-INFO line). The engine must read the server time in the form it gets, put Twitch's current one on
-        // the master it answers from its cache, and ask the backup masters on the same API. The newer form on the older
-        // address is not seen: a "todo" (backlog A40, optional), since the engine picks its reader from the address only.
+        // the master it answers from its cache, and ask the backup masters on the same API. Since 38.2.0 (backlog A40) the
+        // engine reads the form it gets whatever the address, so the two crossed cases, never seen, hold too.
         // In each form: where the server time is, and how the variants are named (IVS-NAME without any group in the newer
         // form, an #EXT-X-MEDIA group per variant in the older one).
         const serverTimeIn = { v2: /#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE="([^"]+)"/, v1: /#EXT-X-TWITCH-INFO:.*SERVER-TIME="([0-9.]+)"/ };
         const variantsIn = { v2: /^#EXT-X-STREAM-INF:.*IVS-NAME=/m, v1: /^#EXT-X-MEDIA:TYPE=VIDEO/m };
-        for (const { form, usher, todo } of [
+        for (const { form, usher } of [
             { form: 'v1', usher: USHER_V1 },
             { form: 'v2', usher: USHER },
-            { form: 'v2', usher: USHER_V1, todo: 'A40: on /api/channel/hls/ the engine reads the older form only, so the player keeps a stale server time' }
+            { form: 'v2', usher: USHER_V1 },
+            { form: 'v1', usher: USHER }
         ]) {
             const v2 = new URL(usher).pathname.startsWith('/api/v2/');
             const other = form === 'v2' ? 'v1' : 'v2';
-            await t.test(`master from ${new URL(usher).pathname.replace(/channel\/.*/, '')} (${form === 'v2' ? '#EXT-X-SESSION-DATA' : '#EXT-X-TWITCH-INFO'}): Twitch's current server time, backups on the same API, ads blocked, break end seen`, { todo }, async () => {
+            await t.test(`master from ${new URL(usher).pathname.replace(/channel\/.*/, '')} (${form === 'v2' ? '#EXT-X-SESSION-DATA' : '#EXT-X-TWITCH-INFO'}): Twitch's current server time, backups on the same API, ads blocked, break end seen`, async () => {
                 const fake = await openFakeTwitch(browser, script);
                 try {
                     const { state } = fake.twitch;

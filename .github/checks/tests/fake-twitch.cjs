@@ -28,9 +28,13 @@ function fakeTwitch() {
     // adsFirst: the live playlist opens with 2 ad segments, and its LIVE-SEQUENCE numbers the first live one (B-060).
     // fmp4: fMP4 segments with an init map (1 top channel in 5). enhanced: the master offers HEVC 1440p first.
     // fail: what goes wrong. gql[playerType or '*'] = HTTP status, or 'slow' (answered after 7 s, past the 5 s limit);
-    //   backupUsher / backupMedia = status for the backups' master / media playlists.
+    //   backupUsher / backupMedia = status for the backups' master / media playlists;
+    //   hangUsher / hangMedia = a backup player type ('site'...) whose master / media playlist answers only after 60 s.
     // backupDelayMs: the backups' media playlists answer this late (a slow CDN, for races between polls).
     // nextMainBody: the next live media playlist is answered with this body instead (a broken answer, once).
+    // heldAds: the end of an ad as Twitch serves it (ryanbr's capture of 2 Dec 2026): its marker has left the live playlist
+    //   with its first segment, while its last two segments are still listed, with their ad titles and no marker; 'all':
+    //   every listed segment is such a leftover (an ad longer than the playlist).
     // gql / gqlAuth: player type and Authorization header of each access-token request, in order.
     // usher: each master request, in order ({ v2, backup, serverTime }). serverTime: the SERVER-TIME of the last master
     //   served, which moves on one second per master, as Twitch's clock does between two requests.
@@ -38,8 +42,8 @@ function fakeTwitch() {
     //   the form of the address.
     const state = {
         mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, backupSkewMs: 0, mainAdsFrom: 0,
-        adsFirst: false, fmp4: false, enhanced: false, fail: { gql: {}, backupUsher: 0, backupMedia: 0 }, backupDelayMs: 0, nextMainBody: null,
-        seq: 1000, gql: [], gqlAuth: [], usher: [], serverTime: '1795990000.000', masterForm: null, served: {}, unknown: []
+        adsFirst: false, fmp4: false, enhanced: false, fail: { gql: {}, backupUsher: 0, backupMedia: 0, hangUsher: '', hangMedia: '' }, backupDelayMs: 0, nextMainBody: null,
+        heldAds: false, seq: 1000, gql: [], gqlAuth: [], usher: [], serverTime: '1795990000.000', masterForm: null, served: {}, unknown: []
     };
     // Moment n of the stream starts at date(n): 2 s segments.
     const date = n => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + n * 2000).toISOString();
@@ -80,14 +84,14 @@ function fakeTwitch() {
     // A DATERANGE line of Twitch's (ID first, as Twitch writes them all).
     const dateRange = (id, cls, at, attributes) => '#EXT-X-DATERANGE:ID="' + id + '",CLASS="' + cls + '",START-DATE="' + at + '",' + attributes;
     const streamSource = (n, at, value) => dateRange('source-' + n, 'twitch-stream-source', at, 'END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="' + value + '"');
-    const media = ({ ads = false, behind = 0, skewMs = 0, adsFrom = 0, adsFirst = false } = {}) => {
+    const media = ({ ads = false, held = false, behind = 0, skewMs = 0, adsFrom = 0, adsFirst = false } = {}) => {
         const count = 4;
         assert.ok(adsFrom < count, 'mainAdsFrom must point at a segment of the playlist (below ' + count + ')');
         const indexes = [...Array(count).keys()];
-        // stitched: a segment of a stitched ad; adSegment: any segment that is not live (a stitched ad, or an ad under a
-        // marker the script does not know).
+        // stitched: a segment of a stitched ad; adSegment: any segment that is not live (a stitched ad, the end of an ad
+        // whose marker has left, or an ad under a marker the script does not know).
         const stitched = k => ads && (adsFirst ? k < 2 : k >= adsFrom);
-        const adSegment = k => stitched(k) || (state.unmarked && !ads && k >= 2);
+        const adSegment = k => stitched(k) || (held && !ads && (held === 'all' || k < 2)) || (state.unmarked && !ads && k >= 2);
         const firstLive = indexes.find(k => !adSegment(k)) ?? 0;
         const ext = state.fmp4 ? '.mp4' : '.ts';
         // The lines a real live playlist carries (probe-master-format.cjs and ryanbr's captures, 1-2 Dec 2026), with
@@ -147,11 +151,14 @@ function fakeTwitch() {
         if (url.hostname === 'usher.ttvnw.net') {
             const v2 = url.pathname.startsWith('/api/v2/');
             if (url.searchParams.get('player_type') === 'picture-by-picture') return reply(master('pbyp', v2));
-            const backup = (url.searchParams.get('token') || '').startsWith('backup-');
+            // A backup's token is 'backup-' + its player type; its master's variants carry it, as each token has its own.
+            const token = url.searchParams.get('token') || '';
+            const backup = token.startsWith('backup-');
             const asked = { v2, backup };
             state.usher.push(asked);
             if (backup && state.fail.backupUsher) return reply('', 'text/plain', state.fail.backupUsher);
-            const body = master(backup ? 'backup' : 'main', v2);
+            if (backup && state.fail.hangUsher && token === 'backup-' + state.fail.hangUsher) await wait(60000);
+            const body = master(backup ? token : 'main', v2);
             asked.serverTime = state.serverTime;
             return reply(body);
         }
@@ -160,10 +167,11 @@ function fakeTwitch() {
             if (untracked) return reply(untrackedMedia(untracked));
             const backup = url.pathname.includes('/backup-');
             if (backup && state.fail.backupMedia) return reply('', 'text/plain', state.fail.backupMedia);
+            if (backup && state.fail.hangMedia && url.pathname.includes('/backup-' + state.fail.hangMedia + '-')) await wait(60000);
             if (!backup && state.nextMainBody !== null) { const body = state.nextMainBody; state.nextMainBody = null; return reply(body); }
             state.seq += 1;
             const body = backup ? media({ ads: state.backupAds, behind: state.backupBehind, skewMs: state.backupSkewMs })
-                : media({ ads: state.mainAds, adsFrom: state.mainAdsFrom, adsFirst: state.adsFirst });
+                : media({ ads: state.mainAds, held: state.heldAds, adsFrom: state.mainAdsFrom, adsFirst: state.adsFirst });
             state.served[url.href] = body;
             if (backup && state.backupDelayMs) await wait(state.backupDelayMs);
             return reply(body);

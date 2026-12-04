@@ -43,11 +43,10 @@ const playerPage = (content = 'live') => `<!doctype html><title>Fake Twitch</tit
     video.getVideoPlaybackQuality = () => ({ totalVideoFrames: s.frames, droppedVideoFrames: 0 });
     document.querySelector('[data-a-target="player-mute-unmute-button"]').addEventListener('click', () => { video.muted = !video.muted; });
     document.querySelector('[data-a-target="player-play-pause-button"]').addEventListener('click', () => { s.paused ? video.play() : video.pause(); });
-    // The browser's media controls (media keys, toolbar, lock screen) reach the player through Media Session, as on Twitch.
-    if (navigator.mediaSession) {
-        navigator.mediaSession.setActionHandler('pause', () => video.pause());
-        navigator.mediaSession.setActionHandler('play', () => video.play());
-    }
+    // Twitch registers no Media Session action (seen on 2 Dec 2026: it sets the metadata only). With no handler, the
+    // browser's media controls (media keys, toolbar, lock screen) pause the video themselves: window.__browserPause()
+    // does what the browser does then, without going through the page's pause().
+    window.__browserPause = () => { if (!s.paused) { s.paused = true; video.dispatchEvent(new Event('pause')); } };
     const worker = new Worker(URL.createObjectURL(new Blob([${JSON.stringify(fakeWorkerCode)}], { type: 'text/javascript' })));
     window.__fixture = { worker, messages: [] };
     worker.addEventListener('message', e => window.__fixture.messages.push(e.data));
@@ -94,6 +93,15 @@ const player = fake => fake.page.evaluate(() => {
             shown: getComputedStyle(document.querySelector('.tas-adblock-overlay')).display !== 'none' } : null };
 });
 const drive = (fake, values) => fake.page.evaluate(values => Object.assign(window.__player, values), values);
+// A player stopped by an error: it looks paused (the pause comes from Twitch, not from the viewer) and shows Twitch's error
+// screen, French interface.
+const errorScreen = fake => fake.page.evaluate(() => {
+    document.querySelector('video').pause();
+    const gate = document.createElement('div');
+    gate.setAttribute('data-a-target', 'player-overlay-content-gate');
+    gate.textContent = 'Une erreur s\'est produite. (Erreur 2000)';
+    document.querySelector('.video-player').appendChild(gate);
+});
 const savedQuality = fake => fake.page.evaluate(() => ({ read: localStorage.getItem('video-quality'), stored: Storage.prototype.getItem.call(localStorage, 'video-quality') }));
 // Waits until the fake player satisfies the condition (polled every 100 ms), or fails with its state after ms.
 async function until(fake, what, condition, ms = 8000) {
@@ -315,15 +323,7 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 await adBreak(fake);
                 await endBreak(fake);
                 await until(fake, 'the end-of-break reload', p => p.setSrc.length === 1);
-                // A player stopped by an error looks paused (the pause comes from Twitch, not from the viewer), and shows
-                // Twitch's error screen, French interface.
-                await fake.page.evaluate(() => {
-                    document.querySelector('video').pause();
-                    const gate = document.createElement('div');
-                    gate.setAttribute('data-a-target', 'player-overlay-content-gate');
-                    gate.textContent = 'Une erreur s\'est produite. (Erreur 2000)';
-                    document.querySelector('.video-player').appendChild(gate);
-                });
+                await errorScreen(fake);
                 const after = await until(fake, 'the dead player is replaced', p => p.setSrc.length === 2, 6000);
                 assert.deepEqual(after.setSrc[1], { isNewMediaPlayerInstance: true, refreshAccessToken: true });
                 await fake.expectLine(/^Le lecteur est bloqué \(erreur 2000\) : nouveau rechargement$/);
@@ -382,25 +382,33 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
     });
 }
 
-// Behaviours wanted for the next version (phase 2 backlog A15, A33, A34, A35, in the knowledge file). Each test fails
-// today and is marked "todo", so the battery stays green; the fix that brings the behaviour removes the mark. Beside
-// some of them, a guard test pins what must still hold after that fix.
+// Phase 2 (backlog A4, A15, A33, A34, A35 in the knowledge file). Written before the fixes, each failed on 38.1.2 for the
+// reason it names; 38.2.0 brings A4, A15, A33 and A34. A35 is still to come (38.3.0): its test stays marked "todo", so
+// the battery stays green, and the fix will only have to remove the mark. Beside some, a guard test pins what must still
+// hold after the fix.
 
-// The browser's media controls (media keys, the toolbar's media button, the lock screen): they reach the page through
-// the Media Session handlers it registered, not as keyboard events, which a hidden tab does not get. Installed before
-// the userscript at the lowest level (the prototype), so whatever a fix wraps around it, the recorded handler is the
-// one the browser would call: window.__mediaSessionHandlers.pause() is the viewer pressing pause there.
+// Records the Media Session handlers the page registers, at the lowest level (the prototype), installed before the
+// userscript: whatever wraps around it, the recorded handler is the one the browser would call for its media controls.
 const mediaControls = `(() => {
     const handlers = window.__mediaSessionHandlers = {};
     if (typeof MediaSession === 'undefined') return;
     const original = MediaSession.prototype.setActionHandler;
     MediaSession.prototype.setActionHandler = function (action, handler) { handlers[action] = handler; return original.call(this, action, handler); };
 })();`;
-// The access tokens the engine asks while a break starts, after the page made the given GQL-looking request: the
-// Authorization header of each one.
-async function backupAuthsAfter(fake, url, authorization) {
-    await fake.page.evaluate(({ url, authorization }) => fetch(url, { method: 'POST', headers: { Authorization: authorization, 'Client-ID': 'fixture' },
-        body: JSON.stringify({ operationName: 'FixtureQuery', variables: {} }) }).catch(() => {}), { url, authorization });
+// The viewer presses pause with the browser's media controls: the registered handler if the page has one, else the
+// browser pauses the video itself (Twitch registers none).
+const mediaControlsPause = fake => fake.page.evaluate(() => {
+    const handler = window.__mediaSessionHandlers.pause;
+    if (handler) handler({ action: 'pause' }); else window.__browserPause();
+});
+// The access tokens the engine asks while a break starts, after the page made the given GQL-looking request (headers as
+// a plain object, or as a Headers object): the Authorization header of each one.
+async function backupAuthsAfter(fake, url, authorization, { asHeaders = false } = {}) {
+    await fake.page.evaluate(({ url, authorization, asHeaders }) => {
+        const headers = { Authorization: authorization, 'Client-ID': 'fixture' };
+        return fetch(url, { method: 'POST', headers: asHeaders ? new Headers(headers) : headers,
+            body: JSON.stringify({ operationName: 'FixtureQuery', variables: {} }) }).catch(() => {});
+    }, { url, authorization, asHeaders });
     const from = fake.twitch.state.gqlAuth.length;
     await adBreak(fake);
     const sent = fake.twitch.state.gqlAuth.slice(from);
@@ -411,15 +419,15 @@ const hideTab = fake => fake.page.evaluate(() => window.__setHidden(true));
 const showTab = fake => fake.page.evaluate(() => window.__setHidden(false));
 
 for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
-    test(`${name}: phase 2, behaviours still to come`, { timeout: 300000 }, async t => {
+    test(`${name}: phase 2 behaviours (38.2.0), and the one still to come`, { timeout: 300000 }, async t => {
         const browser = await chromium.launch({ executablePath, headless: true });
         t.after(() => browser.close());
 
-        await t.test('A15: Twitch\'s player worker reports an error but keeps polling and playing: the stream is left alone', { todo: 'phase 2 (A15): the script reloads at once today' }, async () => {
+        await t.test('A15: Twitch\'s player worker reports an error but keeps polling and playing: the stream is left alone', async () => {
             const fake = await openPlayer(browser);
             try {
                 await fake.throwInWorker();
-                // Longer than the 5 s watch the fix is expected to keep before deciding (ryanbr 68.5.19, TTV-AB 28.0.2).
+                // Longer than the 5 s the script watches the picture before deciding (ryanbr 68.5.19, TTV-AB 28.0.2).
                 await fake.pause(7000);
                 assert.deepEqual((await player(fake)).setSrc, [], 'a playing stream is not reloaded');
             } finally { await fake.close(); }
@@ -437,7 +445,7 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             } finally { await fake.close(); }
         });
 
-        await t.test('A33: identifiers seen on another service\'s GraphQL request are never used for the backup tokens', { todo: 'phase 2 (A33): any address containing "gql" is read today' }, async () => {
+        await t.test('A33: identifiers seen on another service\'s GraphQL request are never used for the backup tokens', async () => {
             const fake = await openPlayer(browser);
             try {
                 const sent = await backupAuthsAfter(fake, 'https://api.example.com/gql', 'OAuth other-service');
@@ -445,20 +453,23 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             } finally { await fake.close(); }
         });
 
-        // Strict on purpose: the viewer's own identifier must stay on the backup tokens (a sub-only stream needs it).
-        await t.test('A33 guard: Twitch\'s own identifiers are used for the backup tokens', async () => {
-            const fake = await openPlayer(browser);
-            try {
-                const sent = await backupAuthsAfter(fake, 'https://gql.twitch.tv/gql', 'OAuth fixture-viewer');
-                assert.ok(sent.every(a => a === 'OAuth fixture-viewer'), 'backup tokens asked with: ' + sent.join(', '));
-            } finally { await fake.close(); }
-        });
+        // Strict on purpose: the viewer's own identifier must stay on the backup tokens (a sub-only stream needs it), with
+        // the headers as Twitch writes them (a plain object) or as a Headers object.
+        for (const asHeaders of [false, true]) {
+            await t.test(`A33 guard: Twitch's own identifiers are used for the backup tokens (headers as ${asHeaders ? 'a Headers object' : 'a plain object'})`, async () => {
+                const fake = await openPlayer(browser);
+                try {
+                    const sent = await backupAuthsAfter(fake, 'https://gql.twitch.tv/gql', 'OAuth fixture-viewer', { asHeaders });
+                    assert.ok(sent.every(a => a === 'OAuth fixture-viewer'), 'backup tokens asked with: ' + sent.join(', '));
+                } finally { await fake.close(); }
+            });
+        }
 
-        await t.test('A34: a pause the viewer makes with the browser\'s media controls while the tab is hidden holds when the tab comes back', { todo: 'phase 2 (A34): the tab-return resume restarts it today' }, async () => {
+        await t.test('A34: a pause the viewer makes with the browser\'s media controls while the tab is hidden holds when the tab comes back', async () => {
             const fake = await openPlayer(browser, { before: [hiddenTab, mediaControls] });
             try {
                 await hideTab(fake);
-                await fake.page.evaluate(() => window.__mediaSessionHandlers.pause({ action: 'pause' }));
+                await mediaControlsPause(fake);
                 assert.equal((await player(fake)).paused, true);
                 await showTab(fake);
                 await fake.pause(1000);
@@ -477,7 +488,34 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             } finally { await fake.close(); }
         });
 
-        await t.test('A35: during a break, a backup stuck at a hole in its buffer jumps past the hole, without a reload', { todo: 'phase 2 (A35): nothing recovers it before the end of the break today' }, async () => {
+        await t.test('A34 guard: a stream the browser paused by itself while the tab was hidden plays again when the tab comes back', async () => {
+            const fake = await openPlayer(browser, { before: [hiddenTab, mediaControls] });
+            try {
+                await hideTab(fake);
+                // Not through the media controls (a power saving, for example): no handler is called.
+                await fake.page.evaluate(() => window.__browserPause());
+                await showTab(fake);
+                await until(fake, 'the stream plays again', p => !p.paused, 3000);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('A4: offline, a dead player is not reloaded; once back online, it is', async () => {
+            const fake = await openPlayer(browser);
+            try {
+                await adBreak(fake);
+                await endBreak(fake);
+                await until(fake, 'the end-of-break reload', p => p.setSrc.length === 1);
+                await fake.context.setOffline(true);
+                await errorScreen(fake);
+                await fake.pause(5000);
+                assert.equal((await player(fake)).setSrc.length, 1, 'no reload while the computer is offline');
+                await fake.expectLine(/^Ordinateur hors connexion : pas de rechargement du lecteur$/);
+                await fake.context.setOffline(false);
+                await until(fake, 'the dead player is replaced once back online', p => p.setSrc.length === 2, 6000);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('A35: during a break, a backup stuck at a hole in its buffer jumps past the hole, without a reload', { todo: 'phase 2, 38.3.0 (A35): nothing recovers it before the end of the break today' }, async () => {
             const fake = await openPlayer(browser);
             try {
                 await adBreak(fake);

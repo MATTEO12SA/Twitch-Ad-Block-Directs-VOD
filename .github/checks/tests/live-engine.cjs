@@ -107,6 +107,8 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 assert.ok(withAds, 'the playlist lists the ad segments once no backup is clean');
                 // The segments announced ahead are ad segments too, and nothing blanks them: they must be gone.
                 assert.deepEqual(prefetches(withAds.text), [], 'no segment announced ahead while ads are blanked:\n' + withAds.text);
+                // 38.2.0 (A29): nor the ad's own lines, with which the player shows Twitch's ad message over the blank video.
+                assert.doesNotMatch(withAds.text, /CLASS="(?:twitch-stitched-ad|twitch-ad-quartile)"/, 'no ad line left on a blanked playlist:\n' + withAds.text);
                 const got = await fake.download(segments(withAds.text));
                 const ads = got.filter(s => s.url.includes('/ad-'));
                 assert.ok(ads.every(s => s.type === 'video/mp4' && s.size > 0), 'every ad segment is replaced:\n' + JSON.stringify(ads));
@@ -201,8 +203,8 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 assert.equal(leaked.text, twitch.state.served[leaked.url], 'detection only: the playlist reaches the player as served');
                 // The worker's clue reaches the page's alarm, which writes the whole report.
                 await fake.expectLine(/^Une pub semble passer sans être bloquée : copie ces lignes pour la signaler$/);
-                // The unknown marker is named (the list also holds Twitch's harmless "timestamp" class today: backlog A39).
-                await fake.expectLine(/^Indice : la playlist de fixture_channel a des segments qui ne sont pas du direct, sans annonce de pub connue du script \(titres : Amazon\|… ; annonces inconnues : (?:[^)]*, )?twitch-renamed-ad(?:, [^)]*)?\)$/);
+                // The unknown marker is named, and only it: Twitch's "timestamp" line is known since 38.2.0 (backlog A39).
+                await fake.expectLine(/^Indice : la playlist de fixture_channel a des segments qui ne sont pas du direct, sans annonce de pub connue du script \(titres : Amazon\|… ; annonces inconnues : twitch-renamed-ad\)$/);
                 await fake.expectLine(/^Page : direct \/fixture_channel — script \d+\.\d+\.\d+ — coupure pub gérée par le script : non — pubs fixes : /);
             } finally {
                 twitch.state.unmarked = false;

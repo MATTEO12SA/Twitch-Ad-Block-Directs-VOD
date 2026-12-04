@@ -103,6 +103,23 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             });
         }
 
+        // 38.2.0 (/ship review): when the player asks the master again, the engine checks that its kept master still works.
+        // No answer within 8 s proves no restart: the stream's state, in the middle of a break, must be kept.
+        await t.test('the check of a kept master that does not answer in 8 s keeps the stream and its break', async () => {
+            const fake = await open({ storage: { matteo12sa_debug: '1' } });
+            try {
+                fake.twitch.state.mainAds = true;
+                assert.ok(allLive((await timedPoll(fake, 6000)).text), 'the break is carried by a clean backup');
+                fake.twitch.state.fail.hangMainOnce = true;
+                const master = await fake.fetchText(USHER);
+                assert.equal(master.key, 'fixture-fetched', master.text);
+                await fake.pause(300);
+                const sessions = fake.consoleLines.filter(l => /New stream session/.test(l));
+                assert.equal(sessions.length, 1, 'the stream is kept, not started again: ' + sessions.join(' | '));
+                assert.ok(allLive((await timedPoll(fake, 6000)).text), 'the break is still blocked');
+            } finally { await fake.close(); }
+        });
+
         await t.test('polls that overlap a slow backup search all get a playlist without ads', async () => {
             const fake = await open();
             try {

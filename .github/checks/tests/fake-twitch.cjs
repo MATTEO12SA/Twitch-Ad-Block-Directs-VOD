@@ -29,7 +29,8 @@ function fakeTwitch() {
     // fmp4: fMP4 segments with an init map (1 top channel in 5). enhanced: the master offers HEVC 1440p first.
     // fail: what goes wrong. gql[playerType or '*'] = HTTP status, or 'slow' (answered after 7 s, past the 5 s limit);
     //   backupUsher / backupMedia = status for the backups' master / media playlists;
-    //   hangUsher / hangMedia = a backup player type ('site'...) whose master / media playlist answers only after 60 s.
+    //   hangUsher / hangMedia = a backup player type ('site'...) whose master / media playlist answers only after 60 s;
+    //   hangMainOnce = the next live media playlist answers only after 60 s (once).
     // backupDelayMs: the backups' media playlists answer this late (a slow CDN, for races between polls).
     // nextMainBody: the next live media playlist is answered with this body instead (a broken answer, once).
     // heldAds: the end of an ad as Twitch serves it (ryanbr's capture of 2 Dec 2026): its marker has left the live playlist
@@ -42,7 +43,7 @@ function fakeTwitch() {
     //   the form of the address.
     const state = {
         mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, backupSkewMs: 0, mainAdsFrom: 0,
-        adsFirst: false, fmp4: false, enhanced: false, fail: { gql: {}, backupUsher: 0, backupMedia: 0, hangUsher: '', hangMedia: '' }, backupDelayMs: 0, nextMainBody: null,
+        adsFirst: false, fmp4: false, enhanced: false, fail: { gql: {}, backupUsher: 0, backupMedia: 0, hangUsher: '', hangMedia: '', hangMainOnce: false }, backupDelayMs: 0, nextMainBody: null,
         heldAds: false, seq: 1000, gql: [], gqlAuth: [], usher: [], serverTime: '1795990000.000', masterForm: null, served: {}, unknown: []
     };
     // Moment n of the stream starts at date(n): 2 s segments.
@@ -168,6 +169,10 @@ function fakeTwitch() {
             const backup = url.pathname.includes('/backup-');
             if (backup && state.fail.backupMedia) return reply('', 'text/plain', state.fail.backupMedia);
             if (backup && state.fail.hangMedia && url.pathname.includes('/backup-' + state.fail.hangMedia + '-')) await wait(60000);
+            if (!backup && state.fail.hangMainOnce) {
+                state.fail.hangMainOnce = false;
+                await wait(60000);
+            }
             if (!backup && state.nextMainBody !== null) { const body = state.nextMainBody; state.nextMainBody = null; return reply(body); }
             state.seq += 1;
             const body = backup ? media({ ads: state.backupAds, behind: state.backupBehind, skewMs: state.backupSkewMs })

@@ -78,7 +78,8 @@ const grab = name => legacySource.match(new RegExp('\\n    (?:async )?function '
 //      segments not titled "live" (an ad whose marker left with its first segment, ryanbr 68.5.66) has them blanked, its
 //      segments announced ahead dropped, does not count toward the break end and is not taken for a dead stream; the teardown counter TotalAllStrippedPolls is read before its reset (ryanbr
 //      68.5.52); the backup master, the backup playlist and the check of a kept master are cut after 8 s and answer 504
-//      (fetchPlaylistWithin; ryanbr 68.5.11); the server time is read in either master form whatever the address; on a
+//      (fetchPlaylistWithin; ryanbr 68.5.11), and a kept master that gets no answer is kept, its stream's state with it;
+//      the server time is read in either master form whatever the address; on a
 //      blanked playlist the stitched-ad and quartile DATERANGE lines are removed (RemoveBlankedAdMarkers, Purple F-20);
 //      the missed-ad alarm knows the "timestamp" class by its exact name; the page fetch hook reads Twitch's GraphQL by its
 //      exact origin, from a string or a URL, with headers as an object or a Headers object (ryanbr 68.5.29/30); an error
@@ -90,7 +91,7 @@ const grab = name => legacySource.match(new RegExp('\\n    (?:async )?function '
 test('live engine is upstream vaft 68.5.7 with only the documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        '953e9ad948b474502a265e653bd10d173809bb103f413c9d9404a820f75276bd');
+        'e716ff3a3a87a21dfc1cf41e029ef2c29dcbf3c0bdda333f8374f1a7fb29a415');
     // No direct console call is left in the engine: every line goes through vaftLog and carries the MATTEO12SA tag.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     // Test overhaul (Dec 2026): no other line of this test reads the code's text. The fingerprint above already changes

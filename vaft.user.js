@@ -724,7 +724,11 @@
                                 // MATTEO12SA: only checked when the cached master has a variant URL to test; fetching undefined
                                 // rejected, and with it the player's master playlist request.
                                 const cachedVariantUrl = streamInfo?.EncodingsM3U8?.match(/^https:.*\.m3u8$/m)?.[0];
-                                if (streamInfo != null && streamInfo.EncodingsM3U8 != null && cachedVariantUrl && (await fetchPlaylistWithin(realFetch, cachedVariantUrl)).status !== 200) {// MATTEO12SA 38.2.0: 8 s at most
+                                // MATTEO12SA 38.2.0: 8 s at most, and no answer in that time proves no restart: the stream's state
+                                // is kept (dropped, in the middle of a break, the break was forgotten). Only a real answer other
+                                // than 200 means the cached encodings are dead.
+                                const keptMasterCheck = streamInfo != null && streamInfo.EncodingsM3U8 != null && cachedVariantUrl ? await fetchPlaylistWithin(realFetch, cachedVariantUrl) : null;
+                                if (keptMasterCheck && keptMasterCheck.status !== 200 && !keptMasterCheck.timedOut) {
                                     // The cached encodings are dead (the stream probably restarted)
                                     streamInfo = null;
                                 }
@@ -878,7 +882,9 @@
         } catch (err) {
             if (!err || err.name !== 'AbortError') throw err;
             vaftLog('[AD DEBUG] No answer in ' + (ms / 1000) + ' s, request given up: ' + String(url).split('?')[0]);
-            return new Response('', { status: 504, statusText: 'No answer (MATTEO12SA)' });
+            const noAnswer = new Response('', { status: 504, statusText: 'No answer (MATTEO12SA)' });
+            noAnswer.timedOut = true;// no answer at all, unlike a 504 from Twitch
+            return noAnswer;
         } finally {
             clearTimeout(timer);
         }

@@ -1,5 +1,22 @@
 # Journal des versions
 
+## 38.3.0 — 7 décembre 2026
+
+Fin de pub sans rechargement du lecteur, et un rechargement en trop retiré sur les chaînes HEVC. Étude du 4 au 7 décembre, puis mesure finale le 7 décembre : 22 fins de pub jouées en même temps avec la 38.2.0 et avec cette version, sur les mêmes chaînes.
+
+- **Fin de pub sans rechargement :**
+  - Avant : le lecteur était rechargé à la fin de chaque pub. L'image s'arrêtait environ 1 seconde, puis repartait 2 secondes en basse qualité (360p).
+  - Maintenant : quand un seul flux de secours propre a porté toute la pub, le lecteur continue simplement sur le direct. Ce flux est la même vidéo que le direct (mêmes morceaux, même heure, mesuré le 4 décembre) : il n'y a rien à vider.
+  - Mesuré sur les 22 fins de pub : arrêt de l'image 0,97 → 0,20 seconde en moyenne, basse qualité (360p) 2,08 → 0,23 seconde, rechargements 21 → 3. Aucun morceau de pub donné au lecteur, image et son toujours calés.
+  - Le retard sur le direct : un lecteur ouvert avec la page joue un peu plus loin du direct qu'un lecteur neuf, et le rechargement l'en rapprochait au passage. Le script avance donc dans la vidéo déjà téléchargée, en gardant d'avance ce qu'un lecteur neuf garde (1,1 seconde en faible latence, 3,6 secondes sinon, médianes relevées sur Twitch). Cela rattrape une partie de l'écart, pas tout : en faible latence, retard médian après la pub de 1,8 seconde, contre 1,6 avec la 38.2.0 (2,1 avant la pub) ; en latence normale, 6,2 secondes contre 5,3 (4 fins de pub seulement). Accélérer la lecture ne marche pas : le lecteur de Twitch remet la vitesse normale.
+  - Le coût de ce déplacement, mesuré sur Twitch : le lecteur le prend comme un saut dans la vidéo, et l'image attend 0,02 à 0,2 seconde. Environ une fois sur huit, il se replace ensuite de lui-même, retélécharge la dernière ou les deux dernières secondes, et l'image s'arrête 0,2 à 0,3 seconde (image et son restent calés). Le `seekTo` du lecteur de Twitch fait de même. Sur 80 fins de pub sans rechargement mesurées, 4 ont eu cet arrêt : c'est bien moins que l'arrêt et la 360p d'un rechargement.
+  - Le rechargement de la 38.2.0 reste fait quand le lecteur ne peut pas continuer tel quel : plus de 7 secondes de retard sur le direct, lecteur en train de charger, retard inconnu, image figée ou morceaux vides pendant la pub, pas de flux de secours propre, flux de secours en 360p, chaîne HEVC passée en AVC pour la pub, ou pub qui n'a pas été portée d'un bout à l'autre par un seul flux de secours propre. Mesuré sur la pub simulée « aucun secours propre » de la batterie : le lecteur finit la pub 5 secondes derrière le direct, et le grand déplacement qu'il faudrait (3,3 et 3,5 secondes) a donné un arrêt les deux fois (0,2 et 1,0 seconde). Ce cas rare garde donc le rechargement de la 38.2.0. Le changement de type de secours en cours de pub n'a jamais été vérifié sans rechargement : il garde donc le rechargement.
+  - Même idée chez ryanbr (68.5.84) et TTV-AB ; ici, le retard sur le direct est demandé au lecteur de Twitch lui-même.
+  - Pour revenir au rechargement à chaque fin de pub : `localStorage.setItem('matteo12sa_nativeAdEnd', 'false')`.
+- **Chaînes HEVC (qualité « améliorée ») : un rechargement de moins par pub :**
+  - Le problème : au début de la pub, le script passe le lecteur en AVC (un rechargement léger), et le même relevé en déclenchait aussitôt un second, complet. Ce second rechargement ouvrait une nouvelle session, souvent avec une nouvelle pub. Trois rechargements pour une seule pub ont été mesurés.
+  - La correction : aucun rechargement anticipé pendant les 3 secondes qui suivent un rechargement. Même correction que [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) 68.5.95 (licence MIT).
+
 ## 38.2.0 — 3 décembre 2026
 
 Première version de la phase 2 : dix corrections et protections, chacune prouvée par un test qui échouait sur la 38.1.2. Plusieurs viennent des corrections publiées par ryanbr, xBandaku, rrro0orrr et TTV-AB (licence MIT pour les reprises de code), comparées une à une à ce script.

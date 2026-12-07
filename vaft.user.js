@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAD VAFT MATTEO12SA
 // @namespace    https://github.com/MATTEO12SA/twitch-vaft-violentmonkey
-// @version      38.2.0
+// @version      38.3.0
 // @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions), filtre les pré-rolls et mid-rolls VOD VAST pris en charge, et refuse les pubs fixes dont la pub à la pause.
 // @updateURL    https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
@@ -55,7 +55,7 @@
     // its own), and the number it sets is above every fork's (ryanbr 100, others up to 685 in December 2026), so a
     // vaft loading after it stands down by its own test. Was 93 (vaft 68.5.7): ryanbr's 68.5.14 then ran beside it.
     const ourTwitchAdSolutionsVersion = 9999;// Used to prevent conflicts with outdated versions of the scripts
-    const MATTEO12SA_VERSION = '38.2.0';// MATTEO12SA: shown in the console; a test keeps it equal to @version
+    const MATTEO12SA_VERSION = '38.3.0';// MATTEO12SA: shown in the console; a test keeps it equal to @version
     vaftLog('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (window.top === window.self) vaftLog('Twitch Ad Block ' + MATTEO12SA_VERSION + ' chargé', 'info');
     window[Symbol.for('MATTEO12SA.vaft.version')] = MATTEO12SA_VERSION;// MATTEO12SA: quoted by the missed-ad alarm
@@ -153,6 +153,8 @@
         scope.BackupSessionMaxAdAgeMs = 60 * 1000;// a session that has carried ads this long is replaced by a new token
         scope.UntrackedReload = true;// reload the player when an untracked live playlist carries ads, see planUntrackedAdReload
         scope.RemoveBlankedAdMarkers = true;// MATTEO12SA 38.2.0: drop the ad's DATERANGE lines where its segments are blanked, see stripAdSegments
+        scope.NativeAdEnd = true;// MATTEO12SA 38.3.0: a break carried whole by a clean backup ends without a reload, see the end of processM3U8's ad handling
+        scope.BlankSegmentsServed = 0;// MATTEO12SA 38.3.0: worker side, blank segments given to the player (holes in its video)
         scope.UntrackedAdReloadAskedAt = 0;// worker side: last reload asked for an untracked playlist
         scope.PictureByPicturePlaylists = new Set();// variants of Twitch's mini player: never tracked, on purpose
     }
@@ -231,6 +233,8 @@
             BackupSessionAdSince: Object.create(null),// MATTEO12SA: per player type, since when its cached session carries ads
             AllBackupsAdLaden: false,// MATTEO12SA: no clean backup type in this break, an ad-laden one is committed
             LoggedEarlyReloadSkipThisBreak: false,// MATTEO12SA
+            BlankSegmentsAtBreakStart: 0,// MATTEO12SA 38.3.0: BlankSegmentsServed when this break started
+            OneBackupCarriedBreak: true,// MATTEO12SA 38.3.0: every poll of this break had a clean backup, always the same type
             BackupSequenceKey: null,// MATTEO12SA: backup session (type and fetch time) the offset below was measured on
             BackupSequenceOffset: 0,// MATTEO12SA: added to the backup's sequence numbers, see getBackupSequenceOffset
             // Early reload
@@ -448,6 +452,7 @@
                     KeepBackupSessions = ${KeepBackupSessions};
                     UntrackedReload = ${UntrackedReload};
                     RemoveBlankedAdMarkers = ${RemoveBlankedAdMarkers};
+                    NativeAdEnd = ${NativeAdEnd};
                     ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
                     GQLDeviceID = ${GQLDeviceID ? JSON.stringify(GQLDeviceID) : null};
                     AuthorizationHeader = ${AuthorizationHeader ? JSON.stringify(AuthorizationHeader) : undefined};
@@ -687,6 +692,7 @@
         fetch = async function(url, options) {
             if (typeof url === 'string') {
                 if (AdSegmentCache.has(url)) {
+                    BlankSegmentsServed++;// MATTEO12SA 38.3.0
                     return new Response(BLANK_MP4);
                 }
                 url = url.trimEnd();
@@ -1414,6 +1420,7 @@
             if (!streamInfo.IsShowingAd) {
                 streamInfo.IsShowingAd = true;
                 streamInfo.AdBreakStartedAt = Date.now();
+                streamInfo.BlankSegmentsAtBreakStart = BlankSegmentsServed;// MATTEO12SA 38.3.0
                 const podLengthMatch = textStr.match(/X-TV-TWITCH-AD-POD-LENGTH="(\d+)"/);
                 const podLength = podLengthMatch ? parseInt(podLengthMatch[1], 10) : 1;
                 // Reset early-reload state for new ad break; allow up to one early reload per ad in pod
@@ -1425,6 +1432,7 @@
                 streamInfo.HasConfirmedAdAttrs = textStr.includes('X-TV-TWITCH-AD-AD-SESSION-ID') || textStr.includes('X-TV-TWITCH-AD-RADS-TOKEN');
                 streamInfo.CycleRescuedThisBreak = false;
                 streamInfo.LastCommittedBackupPlayerType = null;
+                streamInfo.OneBackupCarriedBreak = true;// MATTEO12SA 38.3.0
                 streamInfo.FreezeStartedAt = 0;
                 streamInfo.AllBackupsAdLaden = false;// MATTEO12SA: a search still running from the previous break must not carry it over
                 vaftLog('[AD DEBUG] Ad detected — type: ' + (streamInfo.IsMidroll ? 'midroll' : 'preroll') + ', channel: ' + streamInfo.ChannelName + ', pod: ' + podLength + ' ad(s) (~' + (podLength * 30) + 's expected), signifiers: ' + getMatchedAdSignifiers(textStr).join(', '));
@@ -1774,6 +1782,9 @@
                     }
                 }
                 textStr = backupM3u8;
+                // MATTEO12SA 38.3.0: a backup of another type than the one before it in this break: the player's video joins
+                // two streams, see OneBackupCarriedBreak.
+                if (streamInfo.LastCommittedBackupPlayerType && streamInfo.LastCommittedBackupPlayerType !== backupPlayerType) streamInfo.OneBackupCarriedBreak = false;
                 streamInfo.LastCommittedBackupPlayerType = backupPlayerType;
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
@@ -1826,6 +1837,7 @@
                 vaftLog('[AD DEBUG] Discarded stale backup commit (' + backupPlayerType + ', ' + (Date.now() - backupSearchStart) + 'ms) — break ended during search');
             } else {
                 vaftLog('[AD DEBUG] No ad-free backup stream found — ads may leak. Tried: ' + playerTypesToTry.slice(startIndex).join(', '));
+                streamInfo.OneBackupCarriedBreak = false;// MATTEO12SA 38.3.0: this poll gave the player the live playlist
             }
             // MATTEO12SA 38.1.2: a search that outlived its break (a later poll ended it meanwhile). Its playlist still has
             // the ads it was fetched with, so they are blanked for the player, but on a copy of the stream's state, which
@@ -1857,12 +1869,18 @@
             const maxEarlyReloads = recoveryThin ? Math.max(2, streamInfo.PodLength || 1) : Math.max(1, streamInfo.PodLength || 1);
             const effectiveThreshold = recoveryThin ? 1 : EarlyReloadPollThreshold;
             const earlyReloadDue = EarlyReloadPollThreshold > 0 && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= effectiveThreshold && !streamInfo.EarlyReloadTriggered && (streamInfo.EarlyReloadCount || 0) < maxEarlyReloads;
+            // MATTEO12SA 38.3.0: on an HEVC or AV1 stream, the break's first poll asks the reload to AVC above, and the same
+            // poll strips the whole HEVC playlist with nothing cached yet: an early reload followed at once, a hard one, so
+            // a new session and often a new ad (measured 7 Dec 2026: three reloads for one break). Nothing within 3 s of a
+            // reload (same fix as ryanbr/TwitchAdSolutions 68.5.95, MIT licence).
+            const justReloaded = earlyReloadDue && streamInfo.LastPlayerReload > 0 && Date.now() - streamInfo.LastPlayerReload < 3000;
+            if (justReloaded) vaftLog('[AD DEBUG] Early reload held — the player was reloaded less than 3 s ago');
             // MATTEO12SA: while every backup type carries ads, a reload only starts another preroll (Helli24 v68.13.0).
             if (earlyReloadDue && streamInfo.AllBackupsAdLaden && !streamInfo.LoggedEarlyReloadSkipThisBreak) {
                 streamInfo.LoggedEarlyReloadSkipThisBreak = true;
                 vaftLog('[AD DEBUG] Early reload skipped — every backup type carries ads, a reload would only start another preroll');
             }
-            if (earlyReloadDue && !streamInfo.AllBackupsAdLaden) {
+            if (earlyReloadDue && !streamInfo.AllBackupsAdLaden && !justReloaded) {
                 streamInfo.EarlyReloadTriggered = true;
                 streamInfo.EarlyReloadAwaitingResult = true;
                 streamInfo.EarlyReloadCount = (streamInfo.EarlyReloadCount || 0) + 1;
@@ -1986,6 +2004,7 @@
                 // No segments were stripped (a clean backup carried the whole break): no strip to flush.
                 if (!hadStrippedSegments) {
                     vaftLog('[AD DEBUG] Ad break ended with no segment stripped — clearing backup');
+                    const wasOnCodecSwap = streamInfo.IsUsingModifiedM3U8;// MATTEO12SA 38.3.0
                     streamInfo.IsUsingModifiedM3U8 = false;
                     // Exception: if ANY backup was committed during this break, the
                     // MediaSource buffer has accumulated mixed-source segments (backup-fetched
@@ -1997,12 +2016,37 @@
                     // quality (autoplay-scoped token only serves 360p variant ladder).
                     if (streamInfo.LastCommittedBackupPlayerType) {
                         const isAutoplay = streamInfo.LastCommittedBackupPlayerType === 'autoplay';
-                        const reason = isAutoplay ? 'autoplay (360p) — restoring Source quality' : streamInfo.LastCommittedBackupPlayerType + ' — flushing MediaSource to prevent A/V desync accumulation';
-                        vaftLog('[AD DEBUG] End-of-break reload: ' + reason);
-                        streamInfo.LastPlayerReload = Date.now();
-                        if (!streamInfo.ReloadTimestamps) streamInfo.ReloadTimestamps = [];
-                        streamInfo.ReloadTimestamps.push(Date.now());
-                        postMessage({ key: 'ReloadPlayer', kind: 'early' });
+                        // MATTEO12SA 38.3.0: a clean Source backup is the same video as the live stream (same encode, same
+                        // timestamps and numbering, measured 4 Dec 2026), so the player has nothing to flush and goes on with
+                        // the live stream; no A/V drift was measured after such breaks (7 Dec 2026). Only when the player was
+                        // given nothing else: no frozen poll (replayed segments put it behind live), no blank segment (a hole
+                        // in its video), no early reload, live segments in the playlist, and not an HEVC/AV1 player moved to
+                        // AVC for the break (only a reload brings its own quality back). And only when one clean backup carried
+                        // the whole break (OneBackupCarriedBreak). A break that started without one (every backup with ads, as
+                        // Twitch did on 24-25 Nov 2026) ended 5 s behind live, so the page made its largest moves ahead (3.3 and
+                        // 3.5 s, the battery's simulated break, 7 Dec 2026), and both times Twitch's player sent part of its video
+                        // again and stopped 0.2 and 1.0 s. A move ahead of any size can do it (see doTwitchPlayerTask), but these
+                        // two were the only ones where it went wrong every time: such a break keeps the reload of 38.2.0, whose
+                        // result is known. A change of type was not seen to fail, but no end without reload was ever checked
+                        // after one: it keeps the reload too.
+                        // The page still asks the player how far behind live it plays, and reloads past 7 s, see doTwitchPlayerTask.
+                        const blanksThisBreak = BlankSegmentsServed - streamInfo.BlankSegmentsAtBreakStart;
+                        const nativeReturn = NativeAdEnd && !isAutoplay && totalAllStrippedPolls === 0 && (streamInfo.EarlyReloadCount || 0) === 0
+                            && blanksThisBreak === 0 && streamInfo.OneBackupCarriedBreak && textStr.includes(',live') && !wasOnCodecSwap
+                            && !['hevc', 'av1'].includes(videoCodecFamily(streamInfo.Urls[url]?.Codecs));
+                        if (nativeReturn) {
+                            vaftLog('[AD DEBUG] End of break: back to the live stream without reload (backup ' + streamInfo.LastCommittedBackupPlayerType + ' carried the whole break)');
+                            postMessage({ key: 'ReloadPlayer', kind: 'post-ad' });
+                        } else {
+                            if (blanksThisBreak > 0) vaftLog('[AD DEBUG] ' + blanksThisBreak + ' blank segment(s) given to the player this break — reload kept');
+                            if (!streamInfo.OneBackupCarriedBreak) vaftLog('[AD DEBUG] No single clean backup carried the whole break — reload kept');
+                            const reason = isAutoplay ? 'autoplay (360p) — restoring Source quality' : streamInfo.LastCommittedBackupPlayerType + ' — flushing MediaSource to prevent A/V desync accumulation';
+                            vaftLog('[AD DEBUG] End-of-break reload: ' + reason);
+                            streamInfo.LastPlayerReload = Date.now();
+                            if (!streamInfo.ReloadTimestamps) streamInfo.ReloadTimestamps = [];
+                            streamInfo.ReloadTimestamps.push(Date.now());
+                            postMessage({ key: 'ReloadPlayer', kind: 'early' });
+                        }
                     }
                 } else {
                 // Auto-escalate cooldown: if 3+ reloads in last 5 min, triple the cooldown
@@ -3036,13 +3080,6 @@
             playerBufferState.weJustPaused = Date.now();
             return;
         }
-        if (isReload && document.pictureInPictureElement) {
-            // Downgrade to pause/play to preserve PiP — setSrc exits PiP
-            player.pause();
-            player.play()?.catch?.(() => {});
-            vaftLog('[AD DEBUG] Downgraded reload to pause/play to preserve PiP');
-            return;
-        }
         // MATTEO12SA: a recovery reload is wanted even when playback looks fine ('untracked-ads': it plays a playlist the
         // engine does not filter, and a new instance asks for the master again through the engine).
         const isRecoveryReload = reloadKind === 'worker-recovery' || reloadKind === 'error-recovery' || reloadKind === 'untracked-ads';
@@ -3053,8 +3090,19 @@
             if (video && video.readyState >= 3 && !video.paused && !video.ended) {
                 let latencySec = 0;
                 let latencyKnown = false;
+                // MATTEO12SA 38.3.0: at the end of a break, Twitch's player says itself how far behind live it plays. The
+                // video's seekable range below is always empty on Twitch, so it never knew the delay (measured 4 Dec 2026).
+                if (reloadKind === 'post-ad') {
+                    try {
+                        const live = Number(player.getLiveLatency?.());
+                        if (Number.isFinite(live) && live >= 0 && live < 3600) {
+                            latencySec = live;
+                            latencyKnown = true;
+                        }
+                    } catch (e) {}
+                }
                 try {
-                    if (video.seekable && video.seekable.length > 0) {
+                    if (!latencyKnown && video.seekable && video.seekable.length > 0) {
                         const seekableEnd = video.seekable.end(video.seekable.length - 1);
                         if (Number.isFinite(seekableEnd)) {
                             const calc = Math.max(0, seekableEnd - video.currentTime);
@@ -3067,16 +3115,56 @@
                         }
                     }
                 } catch (e) {}
+                // MATTEO12SA 38.3.0: a player opened with the page plays further behind live than a new one, and stays there
+                // (median 2.1 s before a break against 1.6 s for a new player in low latency, 18 ends of break on Twitch,
+                // 7 Dec 2026): the reload gave that gain on the way. Moving ahead in the video already downloaded gives it without the stop and the 360p
+                // start of a new player, keeping ahead what a new player keeps (median 1.1 s, or 3.6 s outside low latency,
+                // over 30 ends of break on Twitch, 7 Dec 2026), and only when it spares the reload. Speeding up cannot do
+                // it: Twitch's player sets the playback rate back to 1. The move is made on the video, so it is measured on
+                // the video's own buffered range that holds the playhead. Its cost, measured on a live stream without this
+                // script (7 Dec 2026): Twitch's player takes the move as a seek, the picture waits 0.02 to 0.2 s, and about
+                // one move in eight it moves again by itself, sends the last 1 to 2 s of video again and stops 0.2 to 0.3 s
+                // (picture and sound stay together; its own seekTo does the same). Kept: far less than the reload's stop
+                // and 360p, for the delay it saves.
+                if (reloadKind === 'post-ad' && latencyKnown) {
+                    try {
+                        const keep = player.isLiveLowLatency?.() === false ? 3.6 : 1.1;
+                        for (let i = 0; i < video.buffered.length; i++) {
+                            if (video.buffered.start(i) <= video.currentTime && video.currentTime <= video.buffered.end(i)) {
+                                const step = video.buffered.end(i) - video.currentTime - keep;
+                                if (step >= 0.3 && step < latencySec && latencySec - step <= 7) {
+                                    vaftLog('[AD DEBUG] Moving ' + step.toFixed(1) + 's ahead in the downloaded video (' + latencySec.toFixed(1) + 's → ' + (latencySec - step).toFixed(1) + 's behind live)');
+                                    video.currentTime += step;
+                                    latencySec -= step;
+                                }
+                                break;
+                            }
+                        }
+                    } catch (e) {}
+                }
                 if (!latencyKnown) {
                     vaftLog('[AD DEBUG] Latency unknown (seekable unavailable) — proceeding with reload');
                 } else if (latencySec > 7) {
                     vaftLog('[AD DEBUG] Player playing but ' + latencySec.toFixed(1) + 's behind live — proceeding with reload to reset latency');
                 } else {
                     vaftLog('[AD DEBUG] Skipping reload — player healthy (readyState=' + video.readyState + ', playing, latency=' + latencySec.toFixed(1) + 's)');
+                    if (reloadKind === 'post-ad') vaftLog('Retour au direct sans rechargement (retard ' + latencySec.toFixed(1) + ' s)', 'info');// MATTEO12SA 38.3.0
                     postTwitchWorkerMessage('ReloadSkipped');
                     return;
                 }
             }
+        }
+        // MATTEO12SA 38.3.0: an end of break the player cannot take as it is (too far behind live, loading, delay
+        // unknown) gets the reload of 38.2.0: a new instance with a new token.
+        if (reloadKind === 'post-ad') reloadKind = 'early';
+        // MATTEO12SA 38.3.0: checked after the healthy player above (it was before), so that a player in picture in
+        // picture that needs nothing at the end of a break gets nothing, instead of a pause and play.
+        if (isReload && document.pictureInPictureElement) {
+            // Downgrade to pause/play to preserve PiP — setSrc exits PiP
+            player.pause();
+            player.play()?.catch?.(() => {});
+            vaftLog('[AD DEBUG] Downgraded reload to pause/play to preserve PiP');
+            return;
         }
         if (isReload) {
             const lsKeyQuality = 'video-quality';
@@ -3591,6 +3679,10 @@
         if (localStorage.getItem('matteo12sa_removeBlankedAdMarkers') === 'false') {// MATTEO12SA 38.2.0
             RemoveBlankedAdMarkers = false;
             vaftLog('[AD DEBUG] Ad markers kept on blanked playlists via localStorage — Twitch may show its ad message');
+        }
+        if (localStorage.getItem('matteo12sa_nativeAdEnd') === 'false') {// MATTEO12SA 38.3.0
+            NativeAdEnd = false;
+            vaftLog('[AD DEBUG] End of break without reload disabled via localStorage — the player is reloaded after every backup');
         }
         const lsDisablePostBreakWedge = localStorage.getItem('twitchAdSolutions_disablePostBreakWedge');
         if (lsDisablePostBreakWedge === 'true') {

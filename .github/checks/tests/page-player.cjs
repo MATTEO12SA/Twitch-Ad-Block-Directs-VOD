@@ -58,6 +58,9 @@ const playerPage = (content = 'live') => `<!doctype html><title>Fake Twitch</tit
     const mediaPlayer = { core,
         getHTMLVideoElement: () => { s.videoReads++; return video; },
         getBufferDuration: () => s.stalled ? 0.1 : s.ahead,
+        // Twitch's player says how far behind live it plays (latency: set by a test, else unknown), and whether it is in
+        // low latency (lowLatency: false for the normal mode).
+        getLiveLatency: () => s.latency, isLiveLowLatency: () => s.lowLatency !== false,
         isPaused: () => s.paused, play: () => video.play(), pause: () => video.pause(), isAutoQualityMode: () => s.auto,
         getState: () => s.paused ? 'Idle' : s.readyState >= 3 ? 'Playing' : 'Buffering', load() {} };
     const playerState = {
@@ -383,9 +386,9 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
 }
 
 // Phase 2 (backlog A4, A15, A33, A34, A35 in the knowledge file). Written before the fixes, each failed on 38.1.2 for the
-// reason it names; 38.2.0 brings A4, A15, A33 and A34. A35 is still to come (38.3.0): its test stays marked "todo", so
-// the battery stays green, and the fix will only have to remove the mark. Beside some, a guard test pins what must still
-// hold after the fix.
+// reason it names; 38.2.0 brings A4, A15, A33 and A34. A35 is still to come (never seen on Twitch so far): its test stays
+// marked "todo", so the battery stays green, and the fix will only have to remove the mark. Beside some, a guard test
+// pins what must still hold after the fix.
 
 // Records the Media Session handlers the page registers, at the lowest level (the prototype), installed before the
 // userscript: whatever wraps around it, the recorded handler is the one the browser would call for its media controls.
@@ -515,7 +518,7 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             } finally { await fake.close(); }
         });
 
-        await t.test('A35: during a break, a backup stuck at a hole in its buffer jumps past the hole, without a reload', { todo: 'phase 2, 38.3.0 (A35): nothing recovers it before the end of the break today' }, async () => {
+        await t.test('A35: during a break, a backup stuck at a hole in its buffer jumps past the hole, without a reload', { todo: 'phase 2 (A35): nothing recovers it before the end of the break today' }, async () => {
             const fake = await openPlayer(browser);
             try {
                 await adBreak(fake);
@@ -525,6 +528,313 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 const to = await fake.page.evaluate(() => window.__player.seeks[window.__player.seeks.length - 1]);
                 assert.ok(to >= t0 + 3, 'jumped to ' + to + ', the hole ends at ' + (t0 + 3));
                 assert.deepEqual((await player(fake)).setSrc, [], 'no reload needed');
+            } finally { await fake.close(); }
+        });
+    });
+}
+
+// 38.3.0: the end of a break a clean backup carried whole, without a reload (study of 4 to 7 Dec 2026). Each test that
+// names what 38.2.0 did failed on 38.2.0; the guards pin the cases that keep the reload of 38.2.0.
+const FULL_RELOAD = { isNewMediaPlayerInstance: true, refreshAccessToken: true };
+const reloadKinds = async (fake, from) => (await fake.messages(from)).filter(m => m.key === 'ReloadPlayer').map(m => m.kind ?? null);
+// A break a clean backup carries (unless told otherwise), then its end, the player `latency` s behind live (undefined:
+// unknown). Returns the engine's reload requests from the end of the break on (their kind), the player, the journal
+// lines and the playback positions set (moves in the video).
+async function breakThenEnd(fake, { latency, set = {}, backupAds = false, tokens = null, beforeEnd = null, afterEnd = null, settle = 4500 } = {}) {
+    await drive(fake, { latency, ...set });
+    await adBreak(fake, { backupAds, tokens });
+    await fake.pause(2500);
+    if (beforeEnd) await beforeEnd();
+    return endAndCollect(fake, { afterEnd, settle });
+}
+// Ends the break, waits for the engine's first reload request (15 s at most), then `settle` ms more for what follows.
+async function endAndCollect(fake, { afterEnd = null, settle = 4500 } = {}) {
+    const from = await fake.messageCount();
+    const lines = fake.consoleLines.length;
+    await endBreak(fake);
+    if (afterEnd) await afterEnd();
+    const end = Date.now() + 15000;
+    while (Date.now() < end && !(await reloadKinds(fake, from)).length) await fake.pause(200);
+    await fake.pause(settle);
+    return { kinds: await reloadKinds(fake, from), player: await player(fake), lines: fake.consoleLines.slice(lines),
+        seeks: await fake.page.evaluate(() => window.__player.seeks.slice()) };
+}
+const logged = (r, pattern) => r.lines.some(l => pattern.test(l));
+
+for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
+    test(`${name}: end of a break without reload (38.3.0)`, { timeout: 600000 }, async t => {
+        const browser = await chromium.launch({ executablePath, headless: true });
+        t.after(() => browser.close());
+        const debug = { storage: { matteo12sa_debug: '1' } };
+
+        await t.test('a clean backup carried the break, the player plays 2.5 s behind live: it goes on with the live stream, no reload (38.2.0: a reload)', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await breakThenEnd(fake, { latency: 2.5 });
+                assert.deepEqual(r.kinds, ['post-ad']);
+                assert.deepEqual(r.player.setSrc, [], 'no reload');
+                assert.deepEqual(r.seeks, [], 'no move in the video: it is close enough to live');
+                assert.ok(logged(r, /^Retour au direct sans rechargement \(retard 2\.5 s\)$/), r.lines.join('\n'));
+                assert.equal(r.player.banner?.shown ?? false, false, 'the banner is gone');
+                assert.equal(r.player.paused, false);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('two breaks in a row: each ends without a reload (38.2.0: two reloads)', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const first = await breakThenEnd(fake, { latency: 2.5 });
+                await fake.pause(3000);
+                const second = await breakThenEnd(fake, { latency: 2.5 });
+                assert.deepEqual([first.kinds, second.kinds], [['post-ad'], ['post-ad']]);
+                assert.deepEqual(second.player.setSrc, []);
+            } finally { await fake.close(); }
+        });
+
+        // A player opened with the page plays further behind live than a new one: it moves ahead in its downloaded
+        // video, keeping ahead what a new player keeps (1.1 s in low latency, 3.6 s otherwise).
+        for (const [latency, ahead, lowLatency, step] of [[3, 2.5, true, 1.4], [9, 6, true, 4.9], [8, 6.3, false, 2.7]]) {
+            const mode = lowLatency ? 'low latency' : 'normal latency';
+            await t.test(`${mode}, ${latency} s behind live with ${ahead} s downloaded ahead: moves ${step} s ahead, no reload (38.2.0: a reload)`, async () => {
+                const fake = await openPlayer(browser, debug);
+                try {
+                    const r = await breakThenEnd(fake, { latency, set: { ahead, lowLatency } });
+                    const after = (latency - step).toFixed(1);
+                    assert.deepEqual(r.player.setSrc, [], 'no reload');
+                    assert.equal(r.seeks.length, 1, 'one move: ' + JSON.stringify(r.seeks));
+                    assert.ok(r.lines.includes(`Moving ${step.toFixed(1)}s ahead in the downloaded video (${latency.toFixed(1)}s → ${after}s behind live)`), r.lines.join('\n'));
+                    assert.ok(r.lines.includes(`Retour au direct sans rechargement (retard ${after} s)`), r.lines.join('\n'));
+                    assert.equal(r.player.paused, false);
+                    assert.deepEqual(fake.pageErrors, []);
+                } finally { await fake.close(); }
+            });
+        }
+
+        await t.test('too little downloaded ahead to move (1.3 s): no move, and no reload at 2.5 s behind live (38.2.0: a reload)', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await breakThenEnd(fake, { latency: 2.5, set: { ahead: 1.3 } });
+                assert.deepEqual(r.kinds, ['post-ad']);
+                assert.deepEqual(r.seeks, []);
+                assert.deepEqual(r.player.setSrc, []);
+            } finally { await fake.close(); }
+        });
+
+        // Guards: the reload of 38.2.0 is kept for every end of break the player cannot take as it is.
+        for (const [what, latency, ahead] of [['9 s behind live, 1 s downloaded ahead', 9, 1], ['12 s behind live, moving 0.9 s ahead would not be enough', 12, 2]]) {
+            await t.test(`${what}: a full reload, no move (38.2.0 reloaded too, without knowing the delay)`, async () => {
+                const fake = await openPlayer(browser, debug);
+                try {
+                    const r = await breakThenEnd(fake, { latency, set: { ahead } });
+                    assert.deepEqual(r.player.setSrc, [FULL_RELOAD], JSON.stringify(r.kinds) + '\n' + r.lines.join('\n') + '\n' + fake.pageErrors.join('\n'));
+                    assert.ok(r.lines.some(l => l.includes(latency.toFixed(1) + 's behind live — proceeding with reload')), r.lines.join('\n'));
+                    assert.ok(!logged(r, /ahead in the downloaded video/), r.lines.join('\n'));
+                } finally { await fake.close(); }
+            });
+        }
+
+        await t.test('guard: delay behind live unknown or absurd (none, -1, 5000, not a number): a full reload', async () => {
+            for (const latency of [undefined, -1, 5000, 'x']) {
+                const fake = await openPlayer(browser, debug);
+                try {
+                    const r = await breakThenEnd(fake, { latency });
+                    assert.deepEqual(r.player.setSrc, [FULL_RELOAD], 'delay ' + latency);
+                } finally { await fake.close(); }
+            }
+        });
+
+        await t.test('guard: player loading at the end of the break: a full reload', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await breakThenEnd(fake, { latency: 2.5, beforeEnd: () => drive(fake, { readyState: 2, stalled: true }) });
+                assert.ok(r.player.setSrc.length >= 1 && r.player.setSrc[0].isNewMediaPlayerInstance, JSON.stringify(r.player.setSrc));
+            } finally { await fake.close(); }
+        });
+
+        await t.test('guard: paused by the viewer during the break: still paused, no reload', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                let plays;
+                const r = await breakThenEnd(fake, { latency: 2.5, beforeEnd: async () => {
+                    await fake.page.click('[data-a-target="player-play-pause-button"]');
+                    plays = (await player(fake)).plays;
+                } });
+                assert.equal(r.player.paused, true);
+                assert.equal(r.player.plays, plays, 'play() never called');
+                assert.deepEqual(r.player.setSrc, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('guard: no backup (tokens refused, ad segments blanked): a full reload as before', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await breakThenEnd(fake, { latency: 2.5, tokens: 500 });
+                assert.ok(r.kinds.includes('early') && !r.kinds.includes('post-ad'), JSON.stringify(r.kinds));
+                assert.ok(r.player.setSrc.some(c => c.isNewMediaPlayerInstance), JSON.stringify(r.player.setSrc));
+            } finally { await fake.close(); }
+        });
+
+        await t.test('guard: every backup has ads (frozen picture during the break): no end without reload', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await breakThenEnd(fake, { latency: 2.5, backupAds: true });
+                assert.ok(!r.kinds.includes('post-ad'), JSON.stringify(r.kinds));
+            } finally { await fake.close(); }
+        });
+
+        // One clean backup for the whole break. Measured on Twitch (7 Dec 2026): a break that started without a clean
+        // backup ended 5 s behind live, and both times the large move ahead (3.3 and 3.5 s) made Twitch's player send part
+        // of its video again and stop 0.2 and 1.0 s; such a break keeps the reload of 38.2.0. Driven by the script's own simulation
+        // (window.simulateAds, as the battery on Twitch drives it): the live playlist counts as ad-laden while its segments
+        // stay live, so nothing is stripped or blanked, and depth d passes over the first d - 1 backup types (9: all). The
+        // type chosen goes first in the list, so depth 1 keeps one type, as a real break does, and depth 2 changes it at every poll.
+        const simulatedBreak = async (fake, depths) => {
+            for (const depth of depths) {
+                await fake.page.evaluate(d => window.simulateAds(d), depth);
+                await fake.pause(2500);
+            }
+            return endAndCollect(fake, { afterEnd: () => fake.page.evaluate(() => window.simulateAds(0)) });
+        };
+        for (const [what, depths, native] of [
+            ['no clean backup at the start of the break, one at its end', [9, 1], false],
+            ['the backup changes type during the break', [1, 2], false],
+            ['the same backup type for the whole break', [1, 1], true]]) {
+            await t.test(`guard: ${what}: ${native ? 'no reload' : 'a full reload, as in 38.2.0; the next break, carried by one backup, ends without one'}`, async () => {
+                const fake = await openPlayer(browser, debug);
+                try {
+                    await drive(fake, { latency: 2.5 });
+                    const r = await simulatedBreak(fake, depths);
+                    // On failure: the whole journal of the case (what each poll of the break gave the player).
+                    const detail = run => JSON.stringify(run.kinds) + '\n' + fake.consoleLines.join('\n');
+                    if (native) {
+                        assert.deepEqual(r.kinds, ['post-ad'], detail(r));
+                        assert.deepEqual(r.player.setSrc, [], detail(r));
+                    } else {
+                        assert.ok(r.kinds.includes('early') && !r.kinds.includes('post-ad'), detail(r));
+                        assert.deepEqual(r.player.setSrc, [FULL_RELOAD], detail(r));
+                        assert.ok(r.lines.includes('No single clean backup carried the whole break — reload kept'), detail(r));
+                        await fake.pause(3000);
+                        const next = await simulatedBreak(fake, [1, 1]);
+                        assert.deepEqual(next.kinds, ['post-ad'], detail(next));
+                    }
+                    assert.deepEqual(fake.pageErrors, []);
+                } finally { await fake.close(); }
+            });
+        }
+
+        // The end of an ad still listed after its marker left (A41): its segments are blanked; a player that downloaded
+        // them has holes in its video and keeps the reload.
+        for (const download of [true, false]) {
+            await t.test(`the end of the ad stays listed, its blank segments ${download ? 'downloaded: the reload is kept, and the next clean break ends without one (38.2.0: a reload each time)' : 'never downloaded: no reload (38.2.0: a reload)'}`, async () => {
+                const fake = await openPlayer(browser, debug);
+                try {
+                    const served = [];
+                    const r = await breakThenEnd(fake, { latency: 2.5, afterEnd: async () => {
+                        for (let i = 1; i <= 3; i++) {
+                            fake.twitch.state.heldAds = i === 1 ? 'all' : true;
+                            const p = await fake.poll();
+                            const ads = segments(p.text || '').filter(s => s.includes('/ad-'));
+                            if (download && ads.length) served.push(...await fake.download(ads));
+                            await fake.pause(700);
+                        }
+                        fake.twitch.state.heldAds = false;
+                    } });
+                    if (download) {
+                        assert.ok(served.length > 0, 'blank segments were downloaded');
+                        assert.ok(r.kinds.includes('early') && !r.kinds.includes('post-ad'), JSON.stringify(r.kinds));
+                        assert.equal(r.player.setSrc.length, 1);
+                        assert.ok(logged(r, /blank segment\(s\) given to the player this break — reload kept/), r.lines.join('\n'));
+                        // Only this break's blank segments count: the next clean break ends without a reload.
+                        await fake.pause(3000);
+                        const next = await breakThenEnd(fake, { latency: 2.5 });
+                        assert.deepEqual(next.kinds, ['post-ad'], next.lines.join('\n'));
+                    } else {
+                        assert.deepEqual(r.kinds, ['post-ad']);
+                        assert.deepEqual(r.player.setSrc, []);
+                    }
+                } finally { await fake.close(); }
+            });
+        }
+
+        await t.test('HEVC stream moved to AVC for the break: one reload during the break (38.2.0: two), and one at its end to bring HEVC back', async () => {
+            // The stream is HEVC from the player's first request (the engine keeps the first master).
+            const fake = await openFakeTwitch(browser, script, { ...debug, page: playerPage(), worker: false });
+            try {
+                fake.twitch.state.enhanced = true;
+                await fake.useVariant('-1440p60.');
+                await fake.autoPoll(300);
+                await fake.pause(1500);
+                await drive(fake, { latency: 2.5 });
+                fake.twitch.state.mainAds = true;
+                await until(fake, 'the reload to AVC at the start of the break', p => p.setSrc.length >= 1, 10000);
+                // The reloaded player now plays the AVC variant the modified master puts in place of the HEVC one.
+                await fake.useVariant('-chunked.');
+                await fake.pause(4000);
+                const during = (await player(fake)).setSrc;
+                // 38.2.0: the poll that asked the AVC reload also stripped the whole HEVC playlist with nothing cached, and
+                // a full early reload followed at once (a new session, often a new ad).
+                assert.equal(during.length, 1, 'one reload during the break: ' + JSON.stringify(during));
+                await fake.expectLine(/Early reload held — the player was reloaded less than 3 s ago/);
+                const r = await endAndCollect(fake);
+                assert.ok(!r.kinds.includes('post-ad'), 'no end without reload on a player moved to AVC: ' + JSON.stringify(r.kinds));
+                assert.ok(r.player.setSrc.length > during.length, 'a reload at the end of the break');
+            } finally { await fake.close(); }
+        });
+
+        await t.test('guard: matteo12sa_nativeAdEnd = false: a full reload at the end of every break, as in 38.2.0', async () => {
+            const fake = await openPlayer(browser, { storage: { matteo12sa_debug: '1', matteo12sa_nativeAdEnd: 'false' } });
+            try {
+                const r = await breakThenEnd(fake, { latency: 2.5 });
+                assert.deepEqual(r.kinds, ['early']);
+                assert.deepEqual(r.player.setSrc, [FULL_RELOAD]);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('guard: after an end without reload, a frozen picture is still nudged and a stuck player still restarted', async () => {
+            const frozen = await openPlayer(browser, debug);
+            try {
+                await breakThenEnd(frozen, { latency: 2.5, settle: 800 });
+                const before = await player(frozen);
+                await drive(frozen, { framesFrozen: true });
+                await until(frozen, 'a nudge for the frozen picture', p => p.pauses > before.pauses || p.setSrc.length > before.setSrc.length, 12000);
+            } finally { await frozen.close(); }
+            const stuck = await openPlayer(browser, debug);
+            try {
+                await breakThenEnd(stuck, { latency: 2.5, settle: 1000 });
+                const before = await player(stuck);
+                const stall = setInterval(() => drive(stuck, { stalled: true, readyState: 2, networkState: 2 }).catch(() => {}), 300);
+                try {
+                    await until(stuck, 'a restart of the stuck player', p => p.pauses > before.pauses || p.setSrc.length > before.setSrc.length, 30000);
+                } finally { clearInterval(stall); }
+            } finally { await stuck.close(); }
+        });
+
+        // Picture in picture: a reload would close it, so the script only pauses and plays; a player that needs nothing
+        // gets nothing (38.2.0: a pause and play at the end of every break).
+        for (const latency of [2.5, 9]) {
+            await t.test(`picture in picture, ${latency} s behind live: ${latency > 7 ? 'a pause and play, no reload (guard)' : 'nothing at all (38.2.0: a pause and play)'}`, async () => {
+                const fake = await openPlayer(browser, debug);
+                try {
+                    await fake.page.evaluate(() => Object.defineProperty(Document.prototype, 'pictureInPictureElement', { configurable: true, get() { return document.querySelector('video'); } }));
+                    const pausesBefore = (await player(fake)).pauses;
+                    const r = await breakThenEnd(fake, { latency, set: { ahead: 1 } });
+                    assert.deepEqual(r.player.setSrc, []);
+                    assert.equal(r.player.pauses > pausesBefore, latency > 7, 'pauses: ' + pausesBefore + ' → ' + r.player.pauses);
+                    assert.equal(r.player.paused, false);
+                } finally { await fake.close(); }
+            });
+        }
+
+        await t.test('guard: the 360p backup (autoplay) carried the break: a full reload brings the quality back', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                // Every Source type is refused: the engine falls back to the 360p one.
+                fake.twitch.state.fail.gql = { site: 500, popout: 500, mobile_web: 500, embed: 500 };
+                const r = await breakThenEnd(fake, { latency: 2.5 });
+                assert.ok(logged(r, /End-of-break reload: autoplay \(360p\)/), r.lines.join('\n'));
+                assert.deepEqual(r.kinds, ['early']);
+                assert.deepEqual(r.player.setSrc, [FULL_RELOAD]);
             } finally { await fake.close(); }
         });
     });

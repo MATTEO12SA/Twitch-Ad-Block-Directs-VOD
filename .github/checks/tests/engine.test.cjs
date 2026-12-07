@@ -88,10 +88,18 @@ const grab = name => legacySource.match(new RegExp('\\n    (?:async )?function '
 //      on return, as a pause from the viewer's input (Twitch registers no Media Session action); no player or page reload
 //      while the computer is offline, and no attempt of a counted repair spent (ryanbr 68.5.9). Switches: localStorage
 //      matteo12sa_removeBlankedAdMarkers, matteo12sa_workerErrorWatch, matteo12sa_holdMediaKeyPause, matteo12sa_offlineNoRepair.
+//  18. 38.3.0: a break a clean Source backup carried whole (one type at every poll, no frozen poll, no blank segment given to
+//      the player, no early reload, live segments listed, not an HEVC/AV1 player moved to AVC) ends without a reload
+//      ('post-ad'): the page asks
+//      Twitch's player how far behind live it plays (getLiveLatency), moves ahead in the downloaded video to keep what a
+//      new player keeps (1.1 s, 3.6 s outside low latency) when that spares the reload, and reloads as before past 7 s, when
+//      loading, or when the delay is unknown; the picture-in-picture downgrade to pause/play comes after that check, so a
+//      player that needs nothing gets nothing; no early reload within 3 s of a reload (an HEVC stream got a second, full
+//      reload right after its AVC one; ryanbr 68.5.95). Switch: localStorage matteo12sa_nativeAdEnd.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        'e716ff3a3a87a21dfc1cf41e029ef2c29dcbf3c0bdda333f8374f1a7fb29a415');
+        'f5e373079786b531ec7265a7777c39572b8e5335c807991ad059d5fe9aa4dc29');
     // No direct console call is left in the engine: every line goes through vaftLog and carries the MATTEO12SA tag.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     // Test overhaul (Dec 2026): no other line of this test reads the code's text. The fingerprint above already changes

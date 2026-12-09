@@ -36,6 +36,15 @@ function fakeTwitch() {
     // heldAds: the end of an ad as Twitch serves it (ryanbr's capture of 2 Dec 2026): its marker has left the live playlist
     //   with its first segment, while its last two segments are still listed, with their ad titles and no marker; 'all':
     //   every listed segment is such a leftover (an ad longer than the playlist).
+    // heldBreak (38.4.0): an ad break as Twitch ends it (ryanbr's captures of 2-3 Dec 2026, MIT licence, read as data):
+    //   { ads: [[first segment number, segments], ...], hold, marker = true, backups = false }. Once the window would slide
+    //   past the first ad, Twitch keeps it there: MEDIA-SEQUENCE and ELAPSED-SECS stay put and the window grows. After
+    //   the last ad, the source switches back to live (marker: the twitch-stream-source "live" line, written one poll
+    //   before the first live segment, as Twitch does), and live segments pile up behind the finished ads until `hold`
+    //   of them follow (16 in the captures, 32 s); then Twitch drops the block at once and the window is 4 segments
+    //   again. backups: every backup carries the same break at the same moment (some logged-in accounts since 2 Dec
+    //   2026); else they are clean. backupAds: the backups carry these ads instead (their own break, held the same way).
+    //   While it runs, only the live playlist moves the clock on (one segment per poll).
     // gql / gqlAuth: player type and Authorization header of each access-token request, in order.
     // usher: each master request, in order ({ v2, backup, serverTime }). serverTime: the SERVER-TIME of the last master
     //   served, which moves on one second per master, as Twitch's clock does between two requests.
@@ -44,7 +53,7 @@ function fakeTwitch() {
     const state = {
         mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, backupSkewMs: 0, mainAdsFrom: 0,
         adsFirst: false, fmp4: false, enhanced: false, fail: { gql: {}, backupUsher: 0, backupMedia: 0, hangUsher: '', hangMedia: '', hangMainOnce: false }, backupDelayMs: 0, nextMainBody: null,
-        heldAds: false, seq: 1000, gql: [], gqlAuth: [], usher: [], serverTime: '1795990000.000', masterForm: null, served: {}, unknown: []
+        heldAds: false, heldBreak: null, seq: 1000, gql: [], gqlAuth: [], usher: [], serverTime: '1795990000.000', masterForm: null, served: {}, unknown: []
     };
     // Moment n of the stream starts at date(n): 2 s segments.
     const date = n => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + n * 2000).toISOString();
@@ -63,7 +72,12 @@ function fakeTwitch() {
     };
     const hevc = { name: '1440p60', resolution: '2560x1440', codecs: 'hev1.1.6.L150.B0,mp4a.40.2', bandwidth: 9000000, score: 8 };
     const avc = [{ name: 'chunked', label: '1080p60', resolution: '1920x1080', codecs: 'avc1.64002A,mp4a.40.2', bandwidth: 6000000, score: 7 },
-        { name: '720p60', resolution: '1280x720', codecs: 'avc1.4D401F,mp4a.40.2', bandwidth: 3000000, score: 6 }];
+        { name: '720p60', resolution: '1280x720', codecs: 'avc1.4D401F,mp4a.40.2', bandwidth: 3000000, score: 6 },
+        { name: '480p30', resolution: '852x480', codecs: 'avc1.4D401F,mp4a.40.2', bandwidth: 1400000, score: 5 },
+        { name: '360p30', resolution: '640x360', codecs: 'avc1.4D401E,mp4a.40.2', bandwidth: 630000, score: 4 },
+        { name: '160p30', resolution: '284x160', codecs: 'avc1.4D400C,mp4a.40.2', bandwidth: 230000, score: 3 }];
+    // The autoplay backup's ladder: 360p30 and 160p30 only, on every channel probed (probe-player-types.cjs, 8 Dec 2026).
+    const autoplay = avc.slice(3);
     // Twitch's session fields, in the form of the address: one #EXT-X-TWITCH-INFO line on /api/ (observed 2 Dec 2026),
     // one #EXT-X-SESSION-DATA line per field on /api/v2/ (observed 2 Dec 2026, the real player's address), after a first
     // line listing the media Twitch cannot serve. Fictional values; the real ones include the viewer's address and
@@ -80,11 +94,23 @@ function fakeTwitch() {
         return ['#EXTM3U',
             ...(newForm ? [['com.amazon.ivs.unavailable-media', 'W10='], ...fields].map(([id, value]) => '#EXT-X-SESSION-DATA:DATA-ID="' + id + '",VALUE="' + value + '"')
                 : ['#EXT-X-TWITCH-INFO:' + fields.map(([id, value]) => id + '="' + value + '"').join(',')]),
-            ...(state.enhanced ? [hevc, ...avc] : avc).flatMap((v, i) => variant(kind, newForm, v, i === 0)), ''].join('\n');
+            ...(kind === 'backup-autoplay' ? autoplay : state.enhanced ? [hevc, ...avc] : avc).flatMap((v, i) => variant(kind, newForm, v, i === 0 && kind !== 'backup-autoplay')), ''].join('\n');
     };
     // A DATERANGE line of Twitch's (ID first, as Twitch writes them all).
     const dateRange = (id, cls, at, attributes) => '#EXT-X-DATERANGE:ID="' + id + '",CLASS="' + cls + '",START-DATE="' + at + '",' + attributes;
     const streamSource = (n, at, value) => dateRange('source-' + n, 'twitch-stream-source', at, 'END-ON-NEXT=YES,X-TV-TWITCH-STREAM-SOURCE="' + value + '"');
+    // The DATERANGE lines at the head of every live playlist (probe-master-format.cjs and ryanbr's captures, 1-2 Dec 2026),
+    // with fictional values, around its first stream source line: Twitch's trigger marker is in every playlist and must
+    // never be read as an ad.
+    const playlistHead = (seq, sourceLine) => [
+        dateRange('playlist-creation-' + seq, 'timestamp', date(seq), 'END-ON-NEXT=YES,X-SERVER-TIME="1795990000.00"'),
+        dateRange('playlist-session-' + seq, 'twitch-session', date(seq), 'END-ON-NEXT=YES,X-TV-TWITCH-SESSIONID="fixture"'),
+        sourceLine,
+        dateRange('trigger-' + seq, 'twitch-trigger', date(seq), 'END-ON-NEXT=YES,X-TV-TWITCH-TRIGGER-URL="https://fixture.playlist.ttvnw.net/trigger/fixture"')];
+    // A stitched ad's DATERANGE, where the ad starts (ryanbr's captures of 1-2 Dec 2026).
+    const stitchedAd = (n, at, { seconds = 30, podLength = 1, position = 0, roll = 'MIDROLL' } = {}) => dateRange('stitched-ad-' + n, 'twitch-stitched-ad', at,
+        'DURATION=' + seconds + '.000,X-TV-TWITCH-AD-POD-LENGTH="' + podLength + '",X-TV-TWITCH-AD-POD-POSITION="' + position + '",' +
+        'X-TV-TWITCH-AD-POD-FILLED-DURATION="' + seconds + '",X-TV-TWITCH-AD-ROLL-TYPE="' + roll + '",X-TV-TWITCH-AD-AD-SESSION-ID="fixture"');
     const media = ({ ads = false, held = false, behind = 0, skewMs = 0, adsFrom = 0, adsFirst = false } = {}) => {
         const count = 4;
         assert.ok(adsFrom < count, 'mainAdsFrom must point at a segment of the playlist (below ' + count + ')');
@@ -95,17 +121,12 @@ function fakeTwitch() {
         const adSegment = k => stitched(k) || (held && !ads && (held === 'all' || k < 2)) || (state.unmarked && !ads && k >= 2);
         const firstLive = indexes.find(k => !adSegment(k)) ?? 0;
         const ext = state.fmp4 ? '.mp4' : '.ts';
-        // The lines a real live playlist carries (probe-master-format.cjs and ryanbr's captures, 1-2 Dec 2026), with
-        // fictional values: Twitch's trigger marker is in every playlist and must never be read as an ad.
         const lines = ['#EXTM3U', '#EXT-X-VERSION:' + (state.fmp4 ? 6 : 3), '#EXT-X-TARGETDURATION:6',
             '#EXT-X-MEDIA-SEQUENCE:' + (state.seq - behind),
             '#EXT-X-TWITCH-LIVE-SEQUENCE:' + (state.seq + (adsFirst ? firstLive : 0)),
             '#EXT-X-TWITCH-ELAPSED-SECS:' + (state.seq * 2) + '.000',
             '#EXT-X-TWITCH-TOTAL-SECS:' + (state.seq * 2 + 30) + '.000',
-            dateRange('playlist-creation-' + state.seq, 'timestamp', date(state.seq), 'END-ON-NEXT=YES,X-SERVER-TIME="1795990000.00"'),
-            dateRange('playlist-session-' + state.seq, 'twitch-session', date(state.seq), 'END-ON-NEXT=YES,X-TV-TWITCH-SESSIONID="fixture"'),
-            streamSource(state.seq, date(state.seq), 'live'),
-            dateRange('trigger-' + state.seq, 'twitch-trigger', date(state.seq), 'END-ON-NEXT=YES,X-TV-TWITCH-TRIGGER-URL="https://fixture.playlist.ttvnw.net/trigger/fixture"')];
+            ...playlistHead(state.seq, streamSource(state.seq, date(state.seq), 'live'))];
         if (state.fmp4) lines.push('#EXT-X-MAP:URI="' + EDGE + 'init-0.mp4"');
         if (state.maf) lines.push(dateRange('maf-ad-' + state.seq, 'twitch-maf-ad', date(state.seq), 'PLANNED-DURATION=60.000,END-ON-NEXT=YES,X-TTV-MAF-AD-PRIMARY-POD="6"'));
         if (state.unmarked && !ads) lines.push(dateRange('renamed-' + state.seq, 'twitch-renamed-ad', date(state.seq), 'DURATION=30.000'));
@@ -117,9 +138,7 @@ function fakeTwitch() {
             const at = date(state.seq + k);
             const enters = stitched(k) && !(k > 0 && stitched(k - 1)), leaves = k > 0 && stitched(k - 1) && !stitched(k);
             if (enters) {
-                lines.push(dateRange('stitched-ad-' + (state.seq + k), 'twitch-stitched-ad', at, 'DURATION=30.000,X-TV-TWITCH-AD-POD-LENGTH="1",' +
-                    'X-TV-TWITCH-AD-POD-POSITION="0",X-TV-TWITCH-AD-POD-FILLED-DURATION="30",X-TV-TWITCH-AD-ROLL-TYPE="' + (adsFirst ? 'PREROLL' : 'MIDROLL') +
-                    '",X-TV-TWITCH-AD-AD-SESSION-ID="fixture"'), streamSource(state.seq + k, at, 'Amazon|fixture'));
+                lines.push(stitchedAd(state.seq + k, at, { roll: adsFirst ? 'PREROLL' : 'MIDROLL' }), streamSource(state.seq + k, at, 'Amazon|fixture'));
             }
             if (leaves) lines.push(streamSource(state.seq + k, at, 'live'));
             if (stitched(k)) {
@@ -136,6 +155,51 @@ function fakeTwitch() {
         // a break they are ad segments too.
         for (let k = count; k < count + 2; k++) {
             lines.push('#EXT-X-TWITCH-PREFETCH:' + EDGE + (adSegment(count - 1) ? 'ad-' : 'live-') + (state.seq + k) + ext);
+        }
+        return lines.join('\n') + '\n';
+    };
+    // The playlist of a held break (heldBreak above) at the moment state.seq, whose normal window is state.seq to
+    // state.seq + 3. behind: as for media().
+    const heldMedia = ({ behind = 0, backup = false } = {}) => {
+        const { hold, marker = true } = state.heldBreak;
+        const ads = backup && state.heldBreak.backupAds || state.heldBreak.ads;
+        const adOf = n => ads.findIndex(([from, length]) => n >= from && n < from + length);
+        const start = ads[0][0];
+        const end = ads[ads.length - 1][0] + ads[ads.length - 1][1];// the first live segment after the last ad
+        const last = state.seq + 3;
+        const first = last < end + hold && state.seq > start ? start : state.seq;
+        const source = (n, a) => streamSource(n, date(n), a === -1 ? 'live' : 'Amazon|fixture-' + a);
+        // Twitch leaves EXT-X-TWITCH-LIVE-SEQUENCE out while the window opens on an ad, and writes it before the first
+        // live segment after the ads instead.
+        const lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + (first - behind),
+            ...(adOf(first) === -1 ? ['#EXT-X-TWITCH-LIVE-SEQUENCE:' + first] : []),
+            '#EXT-X-TWITCH-ELAPSED-SECS:' + (first * 2) + '.000', '#EXT-X-TWITCH-TOTAL-SECS:' + (last * 2 + 30) + '.000',
+            ...playlistHead(state.seq, source(first, adOf(first)))];
+        for (let n = first; n <= last; n++) {
+            const a = adOf(n);
+            const at = date(n);
+            if (a !== -1 && n === ads[a][0]) {
+                lines.push(stitchedAd(n, at, { seconds: ads[a][1] * 2, podLength: ads.length, position: a }));
+                if (n > first) lines.push(source(n, a));
+                lines.push('#EXT-X-DISCONTINUITY');
+            }
+            if (a !== -1) lines.push(dateRange('quartile-' + n, 'twitch-ad-quartile', at, 'DURATION=2.000,X-TV-TWITCH-AD-QUARTILE="' + Math.min(n - ads[a][0], 4) + '"'));
+            if (a === -1 && n > first && adOf(n - 1) !== -1) {
+                if (marker) lines.push(source(n, -1));
+                lines.push('#EXT-X-DISCONTINUITY', '#EXT-X-TWITCH-LIVE-SEQUENCE:' + n);
+            }
+            lines.push('#EXT-X-PROGRAM-DATE-TIME:' + at, a === -1 ? '#EXTINF:2.000,live' : '#EXTINF:2.000,Amazon|fixture-' + a, EDGE + (a === -1 ? 'live-' : 'ad-') + n + '.ts');
+        }
+        // The marker comes one poll before the first live segment.
+        if (marker && last === end - 1) lines.push(source(end, -1));
+        for (let n = last + 1; n <= last + 2; n++) lines.push('#EXT-X-TWITCH-PREFETCH:' + EDGE + (adOf(n) === -1 ? 'live-' : 'ad-') + n + '.ts');
+        // An ad's own lines also come one poll before its first segment, after the prefetch lines: its DATERANGE, the source
+        // switching to it and its first quartile (each of ryanbr's 4 captures of 2-3 Dec 2026, at the start of its break).
+        const next = ads.findIndex(([from]) => from === last + 1);
+        if (next !== -1) {
+            const at = date(last + 1);
+            lines.push(stitchedAd(last + 1, at, { seconds: ads[next][1] * 2, podLength: ads.length, position: next }), source(last + 1, next),
+                dateRange('quartile-' + (last + 1), 'twitch-ad-quartile', at, 'DURATION=2.000,X-TV-TWITCH-AD-QUARTILE="0"'));
         }
         return lines.join('\n') + '\n';
     };
@@ -174,8 +238,9 @@ function fakeTwitch() {
                 await wait(60000);
             }
             if (!backup && state.nextMainBody !== null) { const body = state.nextMainBody; state.nextMainBody = null; return reply(body); }
-            state.seq += 1;
-            const body = backup ? media({ ads: state.backupAds, behind: state.backupBehind, skewMs: state.backupSkewMs })
+            if (!(state.heldBreak && backup)) state.seq += 1;
+            const body = state.heldBreak && (!backup || state.heldBreak.backups) ? heldMedia({ behind: backup ? state.backupBehind : 0, backup })
+                : backup ? media({ ads: state.backupAds, behind: state.backupBehind, skewMs: state.backupSkewMs })
                 : media({ ads: state.mainAds, held: state.heldAds, adsFrom: state.mainAdsFrom, adsFirst: state.adsFirst });
             state.served[url.href] = body;
             if (backup && state.backupDelayMs) await wait(state.backupDelayMs);
@@ -338,7 +403,7 @@ async function openFakeTwitch(browser, script, { storage = {}, before = [], page
         download: async urls => (await ask({ key: 'fixture-segments', urls }, ['fixture-segments'])).out,
         // Messages the engine sent to the page, from the given index on (each phase looks at its own).
         messages: (from = 0) => page.evaluate(from => window.__fixture.messages.slice(from)
-            .filter(m => !String(m?.key).startsWith('fixture-')).map(m => ({ key: m.key, hasAds: m.hasAds, kind: m.kind, allBackupsAdLaden: m.allBackupsAdLaden, isStrippingAdSegments: m.isStrippingAdSegments })), from),
+            .filter(m => !String(m?.key).startsWith('fixture-')).map(m => ({ key: m.key, hasAds: m.hasAds, kind: m.kind, keepPlace: m.keepPlace, allBackupsAdLaden: m.allBackupsAdLaden, isStrippingAdSegments: m.isStrippingAdSegments })), from),
         messageCount: () => page.evaluate(() => window.__fixture.messages.length),
         pause: ms => page.waitForTimeout(ms),
         // Console lines arrive asynchronously: resolves true when one matches, false after the delay.

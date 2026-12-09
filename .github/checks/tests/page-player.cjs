@@ -23,14 +23,16 @@ const playerPage = (content = 'live') => `<!doctype html><title>Fake Twitch</tit
     const video = document.querySelector('video');
     const s = window.__player = { readyState: 4, networkState: 1, time: 100, ahead: 6, paused: false, stalled: false,
         auto: true, group: '720p60', content: ${JSON.stringify(content)}, setSrc: [], plays: 0, pauses: 0, seeks: [],
-        reloadMutes: false, videoReads: 0, frames: 0, framesFrozen: false, ranges: null };
+        reloadMutes: false, videoReads: 0, frames: 0, framesFrozen: false, ranges: null, resumeAt: null, seekTimes: [] };
     Object.defineProperties(video, {
         readyState: { get: () => s.readyState },
         networkState: { get: () => s.networkState },
         paused: { get: () => s.paused },
         ended: { get: () => false },
         videoWidth: { get: () => s.readyState >= 2 ? 1280 : 0 },
-        currentTime: { get: () => s.time, set: v => { s.seeks.push(v); s.time = v; } },
+        // resumeAt: a player stuck before a hole plays again once the playhead is put at or past this time (38.4.0).
+        currentTime: { get: () => s.time, set: v => { s.seeks.push(v); s.seekTimes.push(Date.now()); s.time = v;
+            if (s.resumeAt !== null && v >= s.resumeAt) Object.assign(s, { stalled: false, readyState: 4, networkState: 1, ranges: null, resumeAt: null }); } },
         // ranges: [[start, end], ...] set by the test (a buffer with a hole), else one range up to the time played + ahead.
         buffered: { get: () => s.readyState === 0 ? { length: 0, start() { throw new RangeError('empty'); }, end() { throw new RangeError('empty'); } }
             : s.ranges ? { length: s.ranges.length, start: i => s.ranges[i][0], end: i => s.ranges[i][1] }
@@ -48,8 +50,8 @@ const playerPage = (content = 'live') => `<!doctype html><title>Fake Twitch</tit
     // does what the browser does then, without going through the page's pause().
     window.__browserPause = () => { if (!s.paused) { s.paused = true; video.dispatchEvent(new Event('pause')); } };
     const worker = new Worker(URL.createObjectURL(new Blob([${JSON.stringify(fakeWorkerCode)}], { type: 'text/javascript' })));
-    window.__fixture = { worker, messages: [] };
-    worker.addEventListener('message', e => window.__fixture.messages.push(e.data));
+    window.__fixture = { worker, messages: [], times: [] };
+    worker.addEventListener('message', e => { window.__fixture.messages.push(e.data); window.__fixture.times.push(Date.now()); });
     const core = { worker, get paused() { return s.paused; }, state: {
         path: ${JSON.stringify(USHER)},
         get position() { return s.time; }, get bufferedPosition() { return s.time + s.ahead; },
@@ -835,6 +837,187 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 assert.ok(logged(r, /End-of-break reload: autoplay \(360p\)/), r.lines.join('\n'));
                 assert.deepEqual(r.kinds, ['early']);
                 assert.deepEqual(r.player.setSrc, [FULL_RELOAD]);
+            } finally { await fake.close(); }
+        });
+    });
+}
+
+// 38.4.0: an ad break as Twitch ends it since December 2026 (the fake's heldBreak, see held-break.cjs), with every backup
+// carrying the ad unless told otherwise. hole: { gap, ahead }: at the start of the break the player is stuck before a hole
+// (the ad's blank video has no picture), with `ahead` s of live video downloaded `gap` s past the playhead (gap 0: none);
+// put inside that video it plays again, unless stuckAfterJump; next: [from, to], more video downloaded further on, past a
+// second hole (s from the playhead). Returns as endAndCollect, plus the moment the engine
+// ended the break (its first request to reload, or to check, the player: the reload to AVC at the start of an HEVC
+// break does not count), the moves in the video and their moments, and the moves made before the first reload.
+async function heldBreakOnPage(fake, { latency = 2.5, set = {}, backups = true, ads = [[4, 8]], hold = 12, hole = null, stuckAfterJump = false, beforeEnd = null, settle = 4500 } = {}) {
+    await drive(fake, { latency, ...set });
+    const state = fake.twitch.state;
+    const from = await fake.messageCount();
+    const lines = fake.consoleLines.length;
+    const base = state.seq + 1;
+    state.heldBreak = { ads: ads.map(([at, length]) => [base + at, length]), hold, backups };
+    try {
+        await until(fake, 'the banner shows during the break', p => p.banner && p.banner.shown, 20000);
+        let t0 = null;
+        if (hole) {
+            t0 = await fake.page.evaluate(() => window.__player.time);
+            await drive(fake, { stalled: true, readyState: 1, networkState: 2, resumeAt: hole.gap && !stuckAfterJump ? t0 + hole.gap : null,
+                ranges: [[0, t0 + 0.2], ...(hole.gap ? [[t0 + hole.gap, t0 + hole.gap + hole.ahead]] : []), ...(hole.next ? [[t0 + hole.next[0], t0 + hole.next[1]]] : [])] });
+        }
+        if (beforeEnd) await beforeEnd();
+        const end = Date.now() + 60000;
+        while (Date.now() < end && !(await reloadKinds(fake, from)).some(k => k === 'post-ad' || k === 'early')) await fake.pause(100);
+        const endAt = Date.now();
+        await fake.pause(settle);
+        const kinds = await reloadKinds(fake, from);
+        // endMessageAt: when the page got the engine's end of the break (page clock, as seekTimes).
+        const { seeks, seekTimes, reloadAt, endMessageAt } = await fake.page.evaluate(from => {
+            const f = window.__fixture;
+            const k = f.messages.findIndex((m, i) => i >= from && m?.key === 'ReloadPlayer' && (m.kind === 'post-ad' || m.kind === 'early'));
+            return { seeks: window.__player.seeks.slice(), seekTimes: window.__player.seekTimes.slice(), reloadAt: window.__player.setSrc.at(-1)?.at ?? Infinity,
+                endMessageAt: k === -1 ? Infinity : f.times[k] };
+        }, from);
+        // A reload is followed by the script's own move to the live edge: only the moves before it are the hole's.
+        const movesBeforeReload = seeks.filter((v, k) => seekTimes[k] < reloadAt);
+        const r = { kinds, endAt, endMessageAt, t0, seeks, seekTimes, reloadAt, movesBeforeReload, player: await player(fake), lines: fake.consoleLines.slice(lines) };
+        r.detail = 'reloads ' + JSON.stringify(kinds) + ', moves ' + JSON.stringify(seeks) + ' (hole at ' + t0 + '), ' + JSON.stringify(r.player.setSrc) + '\n' + r.lines.join('\n');
+        return r;
+    } finally {
+        state.heldBreak = null;
+    }
+}
+
+for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
+    test(`${name}: end of a break on Twitch's live mark, page side (38.4.0)`, { timeout: 600000 }, async t => {
+        const browser = await chromium.launch({ executablePath, headless: true });
+        t.after(() => browser.close());
+        const debug = { storage: { matteo12sa_debug: '1' } };
+
+        await t.test('every backup carries the ad, the player plays 2.5 s behind live when the break ends: no reload (38.3.0: a full reload, a new session that Twitch can give its own ad)', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await heldBreakOnPage(fake);
+                assert.deepEqual(r.kinds, ['post-ad'], r.detail);
+                assert.deepEqual(r.player.setSrc, [], r.detail);
+                assert.ok(logged(r, /^Retour au direct sans rechargement/), r.detail);
+                assert.equal(r.player.banner?.shown ?? false, false, 'the banner is gone');
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('every backup carries the ad (blank video), 5 s behind live with 4.5 s downloaded ahead when the break ends: no move ahead, no reload (38.4.0 before 8 Dec: a 3.4 s move, after which Twitch\'s player started again from the first segment after the ad, 9.3 s behind live; 38.3.0: a full reload)', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await heldBreakOnPage(fake, { latency: 5, set: { ahead: 4.5 } });
+                assert.deepEqual(r.seeks, [], r.detail);
+                assert.deepEqual(r.kinds, ['post-ad'], r.detail);
+                assert.deepEqual(r.player.setSrc, [], r.detail);
+                assert.ok(logged(r, /^Retour au direct sans rechargement \(retard 5\.0 s\)$/), r.detail);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('guard: a clean backup carried the break, 5 s behind live with 4.5 s downloaded ahead: the move ahead of 38.3.0 is kept (no blank video, no hole)', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await heldBreakOnPage(fake, { backups: false, latency: 5, set: { ahead: 4.5 } });
+                assert.equal(r.seeks.length, 1, r.detail);
+                assert.ok(r.lines.includes('Moving 3.4s ahead in the downloaded video (5.0s → 1.6s behind live)'), r.detail);
+                assert.deepEqual(r.kinds, ['post-ad'], r.detail);
+                assert.deepEqual(r.player.setSrc, [], r.detail);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('every backup carries the ad, the player is stuck in the hole the ad left: 3 s after Twitch\'s mark it moves into the live video downloaded past the hole, before the end of the break, and no reload follows (38.3.0: stuck until a full reload)', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                // Twitch's pace (a poll every 2 s): the end of the break comes 4 s after the mark, after the check.
+                await fake.autoPoll(2000);
+                const r = await heldBreakOnPage(fake, { ads: [[3, 3]], hold: 8, hole: { gap: 6, ahead: 8 } });
+                assert.equal(r.seeks.length, 1, r.detail);
+                assert.ok(r.seeks[0] >= r.t0 + 6 && r.seeks[0] < r.t0 + 7, r.detail);
+                // At Twitch's pace the check 3 s after the release comes about 1 s before the end of the break, whose own check
+                // would move past the hole too, at once.
+                assert.ok(r.endMessageAt - r.seekTimes[0] >= 300, 'the move came ' + (r.endMessageAt - r.seekTimes[0]) + ' ms before the end of the break\n' + r.detail);
+                assert.ok(logged(r, /^Image figée après la pub : saut de [\d.]+ s dans la vidéo déjà chargée$/), r.detail);
+                assert.deepEqual(r.kinds, ['post-ad'], r.detail);
+                assert.deepEqual(r.player.setSrc, [], r.detail);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('the same with Twitch\'s mark and the end of the break close together: the end-of-break check moves past the hole, no reload (38.3.0: a full reload)', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await heldBreakOnPage(fake, { hole: { gap: 10, ahead: 8 } });
+                assert.equal(r.seeks.length, 1, r.detail);
+                assert.ok(r.seeks[0] >= r.t0 + 10, r.detail);
+                assert.deepEqual(r.kinds, ['post-ad'], r.detail);
+                assert.deepEqual(r.player.setSrc, [], r.detail);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('guard: stuck with nothing downloaded past the hole: no move, a full reload at the end of the break', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await heldBreakOnPage(fake, { hole: { gap: 0 } });
+                assert.deepEqual(r.movesBeforeReload, [], r.detail);
+                assert.deepEqual(r.player.setSrc, [FULL_RELOAD], r.detail);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('guard: moved past the hole but still stuck: a full reload 3 s later, not a second move into the video further on', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await heldBreakOnPage(fake, { hole: { gap: 10, ahead: 2, next: [14, 20] }, stuckAfterJump: true, settle: 6000 });
+                assert.equal(r.movesBeforeReload.length, 1, r.detail);
+                assert.ok(r.movesBeforeReload[0] >= r.t0 + 10, r.detail);
+                assert.deepEqual(r.player.setSrc, [FULL_RELOAD], r.detail);
+                assert.ok(r.reloadAt - r.seekTimes[0] >= 2500, 'the reload came ' + (r.reloadAt - r.seekTimes[0]) + ' ms after the move\n' + r.detail);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('guard: paused by the viewer during the break, a hole in the video: no move, no reload, still paused', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                let plays;
+                const r = await heldBreakOnPage(fake, { hole: { gap: 10, ahead: 8 }, beforeEnd: async () => {
+                    await fake.page.click('[data-a-target="player-play-pause-button"]');
+                    plays = (await player(fake)).plays;
+                } });
+                assert.deepEqual(r.seeks, [], r.detail);
+                assert.deepEqual(r.player.setSrc, [], r.detail);
+                assert.equal(r.player.paused, true);
+                assert.equal(r.player.plays, plays, 'play() never called');
+            } finally { await fake.close(); }
+        });
+
+        await t.test('guard: a clean backup carried the break: it ends without a reload, as in 38.3.0, and sooner', async () => {
+            const fake = await openPlayer(browser, debug);
+            try {
+                const r = await heldBreakOnPage(fake, { backups: false });
+                assert.deepEqual(r.kinds, ['post-ad'], r.detail);
+                assert.deepEqual(r.player.setSrc, [], r.detail);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('guard: HEVC stream moved to AVC for the break: the reload at its end is kept, to bring HEVC back', async () => {
+            const fake = await openFakeTwitch(browser, script, { ...debug, page: playerPage(), worker: false });
+            try {
+                fake.twitch.state.enhanced = true;
+                await fake.useVariant('-1440p60.');
+                await fake.autoPoll(300);
+                await fake.pause(1500);
+                const r = await heldBreakOnPage(fake, { beforeEnd: () => fake.useVariant('-chunked.') });
+                assert.ok(!r.kinds.includes('post-ad'), r.detail);
+                assert.ok(r.player.setSrc.length >= 2, 'the reload to AVC, then the one back: ' + r.detail);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('opt-out: with matteo12sa_releaseGapSeek = false no move; the end-of-break check reloads the stuck player', async () => {
+            const fake = await openPlayer(browser, { storage: { matteo12sa_debug: '1', matteo12sa_releaseGapSeek: 'false' } });
+            try {
+                const r = await heldBreakOnPage(fake, { hole: { gap: 10, ahead: 8 } });
+                assert.deepEqual(r.movesBeforeReload, [], r.detail);
+                assert.deepEqual(r.player.setSrc, [FULL_RELOAD], r.detail);
             } finally { await fake.close(); }
         });
     });

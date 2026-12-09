@@ -12,7 +12,7 @@ const { spawnSync } = require('node:child_process');
 const scriptPath = path.join(__dirname, '..', '..', 'vaft.user.js');
 const NODE_FILES = ['tests/release.test.cjs', 'tests/engine.test.cjs', 'tests/vod.test.cjs', 'tests/client-ads.test.cjs', 'tests/alarm.test.cjs'];
 // Quickest first: each mutant stops at the first file that sees it.
-const BROWSER_FILES = ['tests/live-engine.cjs', 'tests/live-faults.cjs', 'tests/native-xhr.cjs', 'tests/page-player.cjs'];
+const BROWSER_FILES = ['tests/live-engine.cjs', 'tests/live-faults.cjs', 'tests/native-xhr.cjs', 'tests/held-break.cjs', 'tests/page-player.cjs'];
 
 // [id, what the bug does, [[text in the script, replacement, which occurrence], ...]]. Without an occurrence number,
 // the text must appear exactly once.
@@ -64,9 +64,9 @@ const MUTANTS = [
     ['derive-sur-vod', 'la correction de retard s\'applique aussi aux VOD', [['if (playerVideo && !isKnownNotLive && playerVideo.buffered.length > 0', 'if (playerVideo && playerVideo.buffered.length > 0']]],
     ['bandeau-vide', 'le bandeau « Pub bloquée » n\'a plus de texte', [['adBlockDiv.P.textContent = \'Pub bloquée\';', 'adBlockDiv.P.textContent = \'\';']]],
     // 38.2.0, phase 2: one per behaviour, each anchored on the line that brings it.
-    ['fin-de-pub-passe', 'les derniers segments d\'une pub, restés sans marqueur, arrivent au lecteur', [['                    AdSegmentCache.set(segmentUrl, heldAt);\n                    heldAdSegments++;', '                    heldAdSegments++;']]],
-    ['fin-de-pub-comptee', 'un relevé qui liste encore des segments de pub compte comme propre (fin de pub trop tôt)', [['                    heldAdSegments++;', '']]],
-    ['fin-de-pub-annonces', 'les segments annoncés d\'avance d\'une fin de pub sans marqueur restent dans la playlist', [['                textStr = pollLines.filter((line) => !line.startsWith(\'#EXT-X-TWITCH-PREFETCH:\') && !line.startsWith(\'#EXT-X-PRELOAD-HINT:\')).join(\'\\n\');\n', '']]],
+    ['fin-de-pub-passe', 'les derniers segments d\'une pub, restés sans marqueur, arrivent au lecteur', [['            for (const segmentUrl of heldAdUrls) AdSegmentCache.set(segmentUrl, heldAt);\n', '']]],
+    ['fin-de-pub-comptee', 'un relevé qui liste encore des segments de pub compte comme propre (fin de pub trop tôt)', [['const heldAdSegments = heldAdUrls.length;', 'const heldAdSegments = 0;']]],
+    ['fin-de-pub-annonces', 'les segments annoncés d\'avance d\'une fin de pub sans marqueur restent dans la playlist', [['                textStr = textStr.split(/\\r?\\n/).filter((line) => !line.startsWith(\'#EXT-X-TWITCH-PREFETCH:\') && !line.startsWith(\'#EXT-X-PRELOAD-HINT:\')).join(\'\\n\');\n', '']]],
     ['fin-de-pub-forcee', 'un relevé fait seulement de restes de pub termine la pub (flux de secours cru mort)', [['const hasLiveSegments = textStr.includes(\',live\') || heldAdSegments > 0;', 'const hasLiveSegments = textStr.includes(\',live\');']]],
     ['compteur-lu-apres', 'le compteur de gels est lu après sa remise à zéro (recalage de fin de pub sauté)', [['totalAllStrippedPolls <= 2 &&', '(streamInfo.TotalAllStrippedPolls || 0) <= 2 &&']]],
     ['secours-sans-delai', 'une requête de secours qui ne répond pas bloque le lecteur (plus de délai de 8 s)', [['const timer = setTimeout(() => controller.abort(), ms);', 'const timer = 0;']]],
@@ -86,7 +86,10 @@ const MUTANTS = [
     ['retour-direct-en-360p', 'une pub portée par le secours 360p (autoplay) finit sans rechargement : le lecteur reste en 360p', [['const nativeReturn = NativeAdEnd && !isAutoplay && ', 'const nativeReturn = NativeAdEnd && ']]],
     ['morceaux-vides-oublies', 'des morceaux vides donnés au lecteur n\'empêchent plus le retour au direct', [['                    BlankSegmentsServed++;// MATTEO12SA 38.3.0\n', '']]],
     ['morceaux-vides-cumules', 'les morceaux vides d\'une pub d\'avant empêchent le retour au direct pour toujours', [['                streamInfo.BlankSegmentsAtBreakStart = BlankSegmentsServed;// MATTEO12SA 38.3.0\n', '']]],
-    ['retour-direct-apres-avc', 'un lecteur HEVC passé en AVC pour la pub y reste (pas de rechargement à la fin)', [['&& !wasOnCodecSwap', '']]],
+    // retour-direct-apres-avc (retirer « && !wasOnCodecSwap ») retiré en 38.4.0 : il ne change rien. Un passage en AVC
+    // vient d'un relevé HEVC de la pub, qui retire tous ses segments : totalAllStrippedPolls === 0 garde déjà le
+    // rechargement. La garde reste dans le script, par prudence. En 38.3.0, il avait été compté « vu » par trois tests
+    // d'avance sans rapport avec le HEVC (des échecs de minutage).
     ['retard-ignore', 'un lecteur à plus de 7 s du direct n\'est plus rechargé à la fin de la pub', [['} else if (latencySec > 7) {', '} else if (latencySec > 7000) {']]],
     ['retard-absurde-cru', 'un retard négatif ou énorme donné par le lecteur est cru', [['if (Number.isFinite(live) && live >= 0 && live < 3600) {', 'if (!Number.isNaN(live)) {']]],
     ['retour-refuse-leger', 'un retour au direct refusé fait un rechargement léger au lieu du rechargement complet de la 38.2.0', [['        if (reloadKind === \'post-ad\') reloadKind = \'early\';\n', '']]],
@@ -100,6 +103,27 @@ const MUTANTS = [
     ['avance-inutile', 'l\'avance est faite même quand le lecteur sera rechargé quand même', [['step < latencySec && latencySec - step <= 7', 'step < latencySec']]],
     ['pip-a-coup-inutile', 'en image dans l\'image, une pause et lecture à chaque fin de pub, même quand le lecteur n\'a besoin de rien', [['        const isRecoveryReload = reloadKind === ', '        if (isReload && document.pictureInPictureElement) { player.pause(); player.play()?.catch?.(() => {}); return; }\n        const isRecoveryReload = reloadKind === ']]],
     ['rechargement-anticipe-double', 'chaîne HEVC : un second rechargement, complet, suit aussitôt celui vers l\'AVC (défaut de la 38.2.0)', [['if (earlyReloadDue && !streamInfo.AllBackupsAdLaden && !justReloaded) {', 'if (earlyReloadDue && !streamInfo.AllBackupsAdLaden) {']]],
+    // 38.4.0, fin de pub sur la marque du direct.
+    ['marque-direct-ignoree', 'la marque « direct » de Twitch n\'est pas lue : la pub finit 30 s plus tard (comme la 38.3.0)', [['if (rawAdTags && LiveMarkerBreakEnd && SimulatedAdsDepth === 0) {', 'if (false) {']]],
+    ['marque-direct-pub-suivante', 'la marque de la première pub termine la coupure alors qu\'une deuxième pub suit', [['if (Number.isFinite(at)) lastAdStart = Math.max(lastAdStart, at);', 'if (Number.isFinite(at)) lastAdStart = lastAdStart || at;']]],
+    ['liberation-off', 'le bloc de pub gardé par Twitch reste dans la playlist du direct', [['            if (EarlyAdRelease) textStr = applyEarlyAdRelease(textStr, streamInfo, \'main\');\n', '']]],
+    ['liberation-secours-off', 'un flux de secours dont la pub est finie garde son bloc de pub vidé dans la playlist', [['                textStr = applyEarlyAdRelease(textStr, streamInfo, backupPlayerType);\n', '']]],
+    ['liberation-numeros','les segments gardés changent de numéro quand le bloc de pub est retiré', [['out.push(\'#EXT-X-MEDIA-SEQUENCE:\' + (Number(seqMatch[1]) + dropped)); continue;', 'out.push(line); continue;']]],
+    ['liberation-secondes', 'le compteur de secondes de Twitch n\'est pas avancé quand le bloc est retiré', [['out.push(Number.isFinite(elapsed) ? \'#EXT-X-TWITCH-ELAPSED-SECS:\' + Number((elapsed + droppedSecs).toFixed(3)) : line);', 'out.push(line);']]],
+    ['liberation-pas-suivie', 'après la pub, la playlist redonnée telle quelle fait reculer la numérotation sous le lecteur, et hors coupure le lecteur reçoit la pub finie', [['const leftoverAds = EarlyAdRelease && liveMarkClean;', 'const leftoverAds = false;']]],
+    ['reprise-en-boucle', 'pendant une pub sur tous les flux, les dernières secondes du direct sont rejouées en boucle (défaut de la 38.3.0)', [['if (NoReplayWhileAllAds && streamInfo.AllBackupsAdLaden) {', 'if (false) {']]],
+    ['rechargement-apres-liberation', 'la fin d\'une pub dont la playlist du direct a été libérée recharge quand même (nouvelle session, nouvelle pub possible)', [['const releaseSkip = SkipReloadAfterRelease && EarlyAdRelease && releasedMain', 'const releaseSkip = false && releasedMain']]],
+    ['liberation-apres-avc', 'un flux HEVC passé en AVC pour la pub y reste (pas de rechargement à la fin)', [['releasedMain && !streamInfo.IsUsingModifiedM3U8 && !enhancedStream;', 'releasedMain && !enhancedStream;']]],
+    ['restes-comptes-pub', 'un relevé compté propre sur la marque est pris pour une fin de pub encore listée (la pub ne finit pas plus tôt)', [['const heldAdUrls = liveMarkClean ? [] : listedAdSegmentUrls(textStr);', 'const heldAdUrls = listedAdSegmentUrls(textStr);']]],
+    ['saut-trou-jamais', 'un lecteur figé dans le trou laissé par la pub n\'avance jamais dans la vidéo déjà chargée', [['                    video.currentTime = start + 0.05;\n', '']]],
+    ['saut-trou-message-ignore', 'le saut du trou attend la fin de la pub au lieu de 3 s après le retrait du bloc', [['if (player && player.getHTMLVideoElement?.() === video0) jumpPastHole(player);', 'void player;']]],
+    ['saut-trou-en-pause', 'le saut du trou relance un lecteur mis en pause par la personne', [['if (!video || player.isPaused?.() || video.paused || video.ended || !(video.readyState < 3)) return false;', 'if (!video || video.ended || !(video.readyState < 3)) return false;']]],
+    ['saut-trou-sans-suite', 'un lecteur encore figé après le saut du trou n\'est plus rechargé', [['                doTwitchPlayerTask(false, true, \'post-ad\', true, keepPlace);\n', '']]],
+    ['saut-trou-en-boucle', 'le contrôle refait 3 s après le saut saute encore au lieu de recharger', [['if (reloadKind === \'post-ad\' && !afterHoleJump && jumpPastHole(player)) {', 'if (reloadKind === \'post-ad\' && jumpPastHole(player)) {']]],
+    ['avance-apres-image-vide', 'après une pub à image vide, la page avance quand même dans la vidéo (le lecteur de Twitch repart du début de l\'après-pub, 9 s de retard)', [['if (reloadKind === \'post-ad\' && latencyKnown && keepPlace) {', 'if (false) {']]],
+    ['avance-apres-retrait', 'après une pub dont les segments ont été retirés, la page n\'est pas prévenue de ne pas avancer', [['const keepPlace = hadStrippedSegments || blanksThisBreak > 0 || totalAllStrippedPolls > 0;', 'const keepPlace = !hadStrippedSegments && (blanksThisBreak > 0 || totalAllStrippedPolls > 0);']]],
+    ['avance-message-perdu', 'la page ne lit pas la consigne de ne pas avancer', [['e.data.kind, false, e.data.keepPlace === true);', 'e.data.kind, false, false);']]],
+    ['qualite-annoncee-fausse', 'la console annonce 360p quand le flux de secours donne du 160p', [["passage en ' + autoplayQuality", "passage en 360p'"]]],
     // VOD module.
     ['vod-rien-bloque', 'plus aucune pub VOD n\'est bloquée', [['if (params.get(\'rt\') !== \'vast3\' || !', 'if (true || params.get(\'rt\') !== \'vast3\' || !']]],
     ['vod-midroll-oublie', 'les mid-rolls VOD passent', [['![\'preroll\', \'midroll\'].includes(params.get(\'bp\'))', '![\'preroll\'].includes(params.get(\'bp\'))']]],
@@ -121,8 +145,9 @@ const files = nodeOnly ? NODE_FILES : [...NODE_FILES, ...BROWSER_FILES.filter(f 
 const original = fs.readFileSync(scriptPath, 'utf8').replace(/\r\n/g, '\n');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vaft-mutants-'));
 // TAP output, whose "not ok N - name" lines name each failing check (Node's default output changes between versions).
+// page-player.cjs alone takes about 11 min since 38.4.0: 30 min before a file is given up.
 const runFile = (testFile, script) => spawnSync(process.execPath, ['--test', '--test-reporter=tap', testFile], {
-    cwd: __dirname, encoding: 'utf8', timeout: 600000,
+    cwd: __dirname, encoding: 'utf8', timeout: 1800000,
     env: { ...process.env, VAFT_TEST_SCRIPT: script, VAFT_TEST_MUTANT: '1' }
 });
 // Every file must pass on the script as it is (same skips): a file that fails anyway (Playwright missing, a browser

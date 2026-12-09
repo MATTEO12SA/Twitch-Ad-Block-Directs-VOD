@@ -1,6 +1,6 @@
 # Twitch Ad Block Directs & VOD
 
-**Par MATTEO12SA · Pour Violentmonkey · Version 38.3.0**
+**Par MATTEO12SA · Pour Violentmonkey · Version 38.4.0**
 
 Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtrer certains formats publicitaires vidéo avant et pendant les rediffusions.
 
@@ -11,7 +11,7 @@ Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtr
 1. Installer [Violentmonkey](https://violentmonkey.github.io/get-it/).
 2. Garder une seule version de VAFT active. Désactiver les anciens scripts TwitchAdSolutions et l'ancien complément **VOD VAST - test** s'il est encore installé.
 3. Cliquer sur **Installer ou mettre à jour le script**, puis confirmer dans Violentmonkey.
-4. Vérifier la version **38.3.0**, puis recharger Twitch.
+4. Vérifier la version **38.4.0**, puis recharger Twitch.
 
 Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'entrée existante **TwitchAD VAFT MATTEO12SA**, remplacer l'ancien code, enregistrer puis recharger Twitch. Le nom et le namespace restent identiques pour conserver cette entrée lors des mises à jour.
 
@@ -23,6 +23,7 @@ Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'e
 - **Flux de secours :** depuis la 38.1.0, le flux de secours est renuméroté sur le direct, pour éviter l'image figée au début d'une pub (depuis la 38.1.1, d'après le numéro que Twitch donne à chaque morceau du direct, plus juste que l'heure). Quand Twitch met des pubs sur tous les flux de secours, le script garde le même flux sans recharger le lecteur pendant la pub. Une pub dans un flux que le script ne suivait pas recharge le lecteur, deux fois au plus en 10 minutes. Chaque changement se désactive seul : voir le [journal des versions](.github/CHANGELOG.md).
 - **Depuis la 38.2.0 :** les derniers morceaux d'une pub, restés dans la playlist après la fin de son annonce, sont remplacés eux aussi ; le message de pub de Twitch n'apparaît plus sur la vidéo vide ; un serveur qui ne répond pas est abandonné au bout de 8 secondes ; une erreur du moteur vidéo de Twitch ne recharge plus une vidéo qui continue de lire ; une pause faite avec les touches multimédias, onglet caché, n'est plus annulée ; rien n'est rechargé hors connexion. Le détail, et comment désactiver chaque changement : [journal des versions](.github/CHANGELOG.md).
 - **Fin de pub sans rechargement :** depuis la 38.3.0, quand un seul flux de secours propre a porté toute la pub, le lecteur continue sur le direct au lieu d'être rechargé : plus d'arrêt d'environ 1 seconde ni de passage en 360p à la fin de la pub. Il se rapproche aussi du direct en avançant dans la vidéo déjà téléchargée (cela fige parfois l'image 0,2 à 0,3 seconde : environ 1 fin de pub sur 20). Le rechargement reste fait quand il le faut (plus de 7 secondes de retard, lecteur qui charge, pas de secours propre…). Pour recharger à chaque fin de pub comme avant : `localStorage.setItem('matteo12sa_nativeAdEnd', 'false')` dans la console, puis recharger.
+- **Pub sur tous les flux (depuis la 38.4.0) :** depuis décembre, Twitch met la pub sur tous les flux de certains comptes et garde le bloc de pub environ 32 secondes après sa fin. Le script lit le moment où Twitch remet le direct : l'image revient environ 3 secondes après la pub, sans rechargement (un rechargement peut relancer une pub), et rien n'est rejoué en boucle pendant la pub. Quand seul le flux de secours en 360p n'a pas la pub (le cas le plus fréquent), la qualité normale revient 7 à 9 secondes après la pub, au lieu d'environ 40, sans rechargement. Pendant la pub elle-même, l'image reste figée : aucun bloqueur ne sait l'éviter. Après ces pubs, le lecteur reste à environ 5 secondes du direct, au lieu d'environ 2 : seul un rechargement rattraperait ce retard. Le détail, et comment désactiver chaque changement : [journal des versions](.github/CHANGELOG.md).
 - **Onglet en arrière-plan :** Twitch baisse la qualité d'un direct dont l'onglet est caché (360p après environ une minute). Depuis la 38.0.6, le script l'en empêche : la qualité reste celle choisie. Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_backgroundQuality', 'false')` dans la console, puis recharger.
 - **Qualité « Auto » :** depuis la 38.1.1, elle reste « Auto » après une pub. Quand le lecteur est quand même rechargé, il repart comme à chaque chargement de page en « Auto » : 2 à 3 secondes en basse qualité, puis il remonte. Avant, le rechargement de fin de pub la fixait sur la qualité du moment (par exemple 720p60).
 - **Rediffusions et highlights :** filtrage ciblé des demandes VAST 3 de pré-roll et de mid-roll, sans bandeau supplémentaire. Depuis la 37.0.8, il s'applique aussi aux highlights et aux rediffusions lancées sur la page d'une chaîne.

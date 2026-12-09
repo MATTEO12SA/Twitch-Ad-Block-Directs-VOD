@@ -187,8 +187,8 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             } finally { await fake.close(); }
         });
 
-        await t.test('a preroll whose playlist opens with ads (LIVE-SEQUENCE numbers a later segment): the backup still gets the live numbering', async () => {
-            const fake = await open();
+        await t.test('a preroll whose playlist opens with ads (LIVE-SEQUENCE numbers a later segment): the backup still gets the live numbering (with matteo12sa_liveMarkerBreakEnd = false: Twitch\'s live mark after the ads ends the break, next test)', async () => {
+            const fake = await open({ storage: { matteo12sa_liveMarkerBreakEnd: 'false' } });
             try {
                 fake.twitch.state.adsFirst = true;
                 fake.twitch.state.backupBehind = 10;
@@ -202,6 +202,44 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 }
             } finally { await fake.close(); }
         });
+
+        await t.test('a playlist that opens with finished ads, Twitch\'s live mark and live segments, no break before: the player gets only the live segments, each keeps its number, no backup is asked (38.3.0: a break and a backup search)', async () => {
+            const fake = await open();
+            try {
+                const tokensBefore = fake.twitch.state.gql.length;
+                const from = await fake.messageCount();
+                fake.twitch.state.adsFirst = true;
+                fake.twitch.state.mainAds = true;
+                for (let i = 0; i < 2; i++) {
+                    const during = await timedPoll(fake, 6000);
+                    assert.ok(allLive(during.text), 'poll ' + i + ', only live segments:\n' + during.text);
+                    assert.equal(sequenceOf(during.text), Number(segments(during.text)[0].match(/live-(\d+)\./)[1]), 'poll ' + i + ', each segment keeps its number:\n' + during.text);
+                    await noAdReachesThePlayer(fake, during.text, 'poll ' + i);
+                }
+                assert.equal(fake.twitch.state.gql.length, tokensBefore, 'no backup token asked: ' + fake.twitch.state.gql.slice(tokensBefore).join(', '));
+                assert.ok(!(await fake.messages(from)).some(m => m.key === 'ReloadPlayer'), 'no reload');
+            } finally { await fake.close(); }
+        });
+
+        // 38.4.0: the autoplay backup offers 360p and 160p only; the console line says the one the player gets.
+        for (const [what, variant, height] of [['the player at 1080p', null, 360], ['the player still at 160p, where Twitch starts', '-160p30.', 160]]) {
+            await t.test(`every Source backup refused, ${what}: the console says the ${height}p the autoplay backup gives (38.3.0: always "360p")`, async () => {
+                const fake = await open();
+                try {
+                    if (variant) {
+                        await fake.useVariant(variant);
+                        assert.ok((await fake.poll()).url.includes(variant));
+                    }
+                    Object.assign(fake.twitch.state.fail.gql, { site: 500, popout: 500, mobile_web: 500, embed: 500 });
+                    fake.twitch.state.mainAds = true;
+                    const during = await timedPoll(fake, 9000);
+                    assert.ok(allLive(during.text), 'a clean backup reaches the player:\n' + during.text);
+                    const given = [...new Set(Object.keys(fake.twitch.state.served).map(u => u.match(/\/backup-autoplay-(\w+)\.m3u8/)?.[1]).filter(Boolean))];
+                    assert.deepEqual(given, [height + 'p30'], 'autoplay variants fetched: ' + given);
+                    await fake.expectLine(new RegExp('^Aucun flux propre en qualité source, passage en ' + height + 'p$'));
+                } finally { await fake.close(); }
+            });
+        }
 
         await t.test('fMP4 channel: ad segments are blanked, the init segment and the live ones are kept', async () => {
             // An fMP4 channel from the start, opened on an ad that every backup carries too: no live segment was seen

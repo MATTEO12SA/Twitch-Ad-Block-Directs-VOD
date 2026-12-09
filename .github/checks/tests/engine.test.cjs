@@ -96,10 +96,30 @@ const grab = name => legacySource.match(new RegExp('\\n    (?:async )?function '
 //      loading, or when the delay is unknown; the picture-in-picture downgrade to pause/play comes after that check, so a
 //      player that needs nothing gets nothing; no early reload within 3 s of a reload (an HEVC stream got a second, full
 //      reload right after its AVC one; ryanbr 68.5.95). Switch: localStorage matteo12sa_nativeAdEnd.
+//  19. 38.4.0, the end of a break on Twitch's live mark (ryanbr 68.5.76 to 68.5.90, Helli24 68.18.0; each shown by a test
+//      that failed on 38.3.0, held-break.cjs and page-player.cjs): a poll whose twitch-stream-source "live" line starts
+//      after the last stitched ad, with 2 live segments after the finished ads (4 without the release), counts as clean,
+//      in and out of a break, and its ads get the blank video (LiveMarkerBreakEnd); from that mark on, the live playlist
+//      given to the player, and a backup's from its own mark, loses everything before its last live segments, with
+//      MEDIA-SEQUENCE and EXT-X-TWITCH-ELAPSED-SECS raised by what was taken out, and stays so after the break while
+//      Twitch keeps the block, as does a live playlist that opens with finished ads and that mark with no break before
+//      (EarlyAdRelease); a break whose live playlist was released ends with the page's check ('post-ad') instead of a
+//      reload, except after the move to AVC or on an HEVC/AV1 stream (SkipReloadAfterRelease), and that check makes no
+//      move ahead in the downloaded video when the player got the blank video during the break (Twitch's player then
+//      started again from the first segment after the ad, further behind live);
+//      the page moves a player stuck in the hole the ad left into the video downloaded past it, 3 s after the release
+//      and at the end-of-break check, then reloads it 3 s later if it is still stuck (releaseGapSeek); while every
+//      backup type carries ads, no clean snapshot nor recovery segment is replayed (NoReplayWhileAllAds). Switches:
+//      localStorage matteo12sa_liveMarkerBreakEnd, matteo12sa_earlyAdRelease, matteo12sa_skipReloadAfterRelease,
+//      matteo12sa_releaseGapSeek, matteo12sa_noReplayWhileAllAds.
+//  20. 38.4.0, console lines that say what happens (live-faults.cjs and live-engine.cjs): the move to the autoplay
+//      backup names the quality the player gets, read from that backup's master as getStreamUrlForResolution picks it
+//      (it offers 360p and 160p only: a player still at 160p got 160p, announced as 360p); the end-of-ad line gives the
+//      time the script blocked ("s de blocage"), not a length the ad itself did not have.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        'f5e373079786b531ec7265a7777c39572b8e5335c807991ad059d5fe9aa4dc29');
+        '8b1358f7ee267bb18d1870affb7f76036e508eafac1b959995327f7f920031d6');
     // No direct console call is left in the engine: every line goes through vaftLog and carries the MATTEO12SA tag.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     // Test overhaul (Dec 2026): no other line of this test reads the code's text. The fingerprint above already changes

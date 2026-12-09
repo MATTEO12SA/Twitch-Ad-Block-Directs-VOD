@@ -58,7 +58,7 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             const from = await fake.pollUntilBreakEnds();
             assert.notEqual(from, null, 'a player reload is asked at break end');
             assert.ok((await fake.messages(from)).some(m => m.key === 'UpdateAdBlockBanner' && m.hasAds === false), 'banner switched off');
-            await fake.expectLine(/^Fin de la pub/);
+            await fake.expectLine(/^Fin de la pub \(\d+\.\d s de blocage\)$/);
         });
 
         await t.test('a backup numbered below the live stream is renumbered onto it by the live sequence, the same way on every poll', async () => {

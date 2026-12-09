@@ -1,5 +1,39 @@
 # Journal des versions
 
+## 38.4.0 — 8 décembre 2026
+
+Pour les comptes où Twitch met la pub sur tous les flux, flux de secours compris (depuis le 2 décembre, pour certains comptes connectés). Pendant la pub elle-même, l'image reste figée ou noire chez tous les bloqueurs : personne ne sait l'éviter. Cette version raccourcit nettement ce qui suit la pub. L'essentiel vient de [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) (68.5.76 à 68.5.90) et de [Helli24/TwitchAdSolutions](https://github.com/Helli24/TwitchAdSolutions) (68.18.0), licence MIT, relu et testé ici sur le vrai format de Twitch.
+
+- **La pub finit dès que Twitch remet le direct :**
+  - Le problème : depuis décembre, après la pub, Twitch garde le bloc de pub en tête de la playlist environ 32 secondes, pendant que le direct reprend derrière. Le script attendait que Twitch retire ce bloc. La pub finissait donc 34 à 36 secondes après sa vraie fin (mesuré en rejouant deux vraies captures de Twitch). Pendant ce temps, l'image restait figée, ou en 360p si un flux de secours propre portait la pub, et le bandeau « Pub bloquée » restait affiché.
+  - La correction : Twitch écrit dans la playlist le moment où le direct reprend, et le script le lit. Sur les mêmes captures, la pub finit maintenant 6 à 8 secondes après sa vraie fin.
+  - Le bloc de pub fini est retiré de la playlist donnée au lecteur, sans changer le numéro des morceaux de vidéo : le lecteur passe tout de suite au direct. Même chose pour un flux de secours dont la pub est finie avant celle du direct, et pour une page ouverte pendant ces 32 secondes : le lecteur reçoit seulement le direct, sans recherche de flux de secours (la 38.3.0 y voyait une nouvelle pub).
+- **Pas de rechargement à la fin de ces pubs :**
+  - Le problème : un rechargement ouvre une nouvelle session, et Twitch peut lui donner sa propre pub. Sur ces comptes, c'était une pub de plus, image figée.
+  - La correction : le lecteur continue sur le direct, avec le contrôle de fin de pub de la 38.3.0 (lecteur sain, au plus 7 secondes de retard). Les chaînes HEVC passées en AVC pour la pub gardent leur rechargement, pour revenir en HEVC.
+  - Après une pub où l'image est restée vide, le script n'avance pas dans la vidéo déjà téléchargée, contrairement à la 38.3.0 après un flux propre. Mesuré sur le vrai Twitch : ce saut faisait repartir le lecteur de Twitch du premier morceau après la pub, et le retard sur le direct passait de 5,4 à 9,3 secondes. Le même saut fait plus tard, quand Twitch retire son bloc, coupait l'image 10 à 12 secondes et laissait le lecteur à 28-30 secondes du direct (3 chaînes sur 3). Sans saut, il reste à environ 5 secondes. Après une pub portée par un flux propre, l'avance de la 38.3.0 est gardée.
+- **Image figée devant le trou laissé par la pub :** le lecteur peut rester bloqué devant le vide laissé par la pub, alors que la suite du direct est déjà téléchargée (chez ryanbr, 3 fins de pub sur 5 depuis le 360p, environ 7 secondes figées puis un rechargement). Le script avance alors juste au début de cette suite. S'il est encore bloqué 3 secondes plus tard, il est rechargé. Rien n'est fait sur un lecteur en pause.
+- **Plus de secondes rejouées en boucle pendant la pub :** quand tous les flux ont la pub, la 38.3.0 redonnait au lecteur les dernières secondes du direct, et chaque relevé de Twitch les faisait rejouer, avec le son. Maintenant, l'image reste figée jusqu'au retour du direct. Même correction que Helli24 68.18.0.
+- **Messages de la console exacts :**
+  - « passage en 360p » donne maintenant la vraie qualité. Le flux de secours de dernier recours n'a que 360p et 160p (vérifié le 8 décembre sur 4 chaînes). Un lecteur encore en 160p, là où Twitch démarre, recevait du 160p annoncé comme du 360p.
+  - « Fin de la pub (X s de blocage) » : c'est le temps pendant lequel le script a bloqué, pas la durée de la pub elle-même. Avant, « (38 s) » laissait croire que la pub durait 38 secondes.
+- **Mesuré sur le vrai Twitch** (8 décembre, la 38.3.0 et cette version en même temps sur la même chaîne, le format de décembre imité sur 3 directs) :
+  - l'image revient environ 3 secondes après la fin de la pub, en qualité normale 2 secondes plus tard. Avec la 38.3.0, elle revenait au bout d'environ 5 secondes, mais en 360p pendant environ 28 secondes, puis venait un rechargement ;
+  - le bandeau « Pub bloquée » disparaît 7 secondes après la fin de la pub, contre environ 35 secondes ;
+  - aucun rechargement, contre un par pub, et aucune rupture de l'image ou du son ;
+  - le prix : le lecteur reste ensuite à environ 4,8 secondes du direct, contre 1,5 seconde après le rechargement de la 38.3.0. Seul un rechargement rattrape ce retard, et c'est justement ce qui peut relancer une pub ;
+  - les pubs ordinaires (un flux de secours propre, ou la pub simulée sur tous les flux) se passent comme avec la 38.3.0.
+- **Mesuré sur le vrai Twitch, le cas le plus fréquent** (9 décembre, 3 chaînes, les deux versions en même temps) : la pub est sur tous les flux sauf le flux de secours en 360p, donc la pub passe en 360p.
+  - Avec cette version, la qualité normale revient 7 à 9 secondes après la fin de la pub, sans arrêt de l'image ni rechargement. Le bandeau « Pub bloquée » disparaît au même moment.
+  - Avec la 38.3.0, le 360p restait environ 37 secondes après la pub, jusqu'à ce que Twitch retire son bloc. Venait ensuite un rechargement : l'image s'arrêtait 0,9 à 1,2 seconde, puis restait encore 2,7 secondes en 360p. La qualité normale revenait donc au bout de 40 à 41 secondes.
+  - Le retard sur le direct après la pub est le même qu'avec la 38.3.0 (1,7 à 2,4 secondes, contre 1,6 à 2,2).
+- **Pour couper un changement** (dans la console, puis recharger) : `localStorage.setItem('<nom>', 'false')` avec :
+  - `matteo12sa_liveMarkerBreakEnd` : la pub finit quand Twitch retire le bloc, comme la 38.3.0 ;
+  - `matteo12sa_earlyAdRelease` : le bloc fini reste dans la playlist (vidéo vide) ;
+  - `matteo12sa_skipReloadAfterRelease` : rechargement à la fin de ces pubs, ce qui ramène le lecteur près du direct ;
+  - `matteo12sa_releaseGapSeek` : pas d'avance devant le trou laissé par la pub ;
+  - `matteo12sa_noReplayWhileAllAds` : les dernières secondes du direct sont rejouées pendant la pub, comme la 38.3.0.
+
 ## 38.3.0 — 7 décembre 2026
 
 Fin de pub sans rechargement du lecteur, et un rechargement en trop retiré sur les chaînes HEVC. Étude du 4 au 7 décembre, puis mesure finale le 7 décembre : 22 fins de pub jouées en même temps avec la 38.2.0 et avec cette version, sur les mêmes chaînes.

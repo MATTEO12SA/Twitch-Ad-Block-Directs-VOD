@@ -21,7 +21,8 @@ async function noAdReachesThePlayer(fake, text, what) {
 }
 // 38.5.0: the backups opened ahead outside a break (mobile_feed and site) carry a break even when its own token requests
 // fail. The tests of the search a break makes on its own (a slow or refused token, a backup that does not answer, no
-// backup search at all) turn them off; zero-360p.cjs tests them.
+// backup search at all) turn them off; zero-360p.cjs tests them. Without it, the first poll opens them while the test
+// sets its fault, and the result depends on which comes first (39.0.0: seen on GitHub).
 const COLD = { storage: { matteo12sa_warmBackups: 'false' } };
 // A poll timed from the test: the player must get its playlist within ms.
 async function timedPoll(fake, ms) {
@@ -50,7 +51,7 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 ['backup master missing (403)', s => { s.fail.backupUsher = 403; }],
                 ['backup playlist missing (404)', s => { s.fail.backupMedia = 404; }]
             ]) {
-                const fake = await open();
+                const fake = await open(COLD);
                 try {
                     apply(fake.twitch.state);
                     fake.twitch.state.mainAds = true;

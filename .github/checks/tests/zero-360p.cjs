@@ -1,0 +1,280 @@
+'use strict';
+
+// 38.5.0, "zero 360p": since December 2026 Twitch decides the ad when a session is created, for the viewer who asks. A
+// backup asked with the page's identity got that viewer's ad on every full-quality type, and the break went to the 360p
+// backup. End to end in a real browser against the fake Twitch (fake-twitch.cjs), worker side:
+// - the backup tokens are asked as a viewer of their own, each backup master a playback session of its own (the idea of
+//   scamorza/TwitchAdBlock 2.3.0, MIT licence), and with the page's identity again when Twitch refuses that;
+// - mobile_feed, asked as the Android app, comes first;
+// - the backups are opened ahead outside a break, never read before it (scamorza's rule: Twitch stitches a break into
+//   the sessions it serves), and dropped at its end;
+// - the 360p backup stays behind full quality, so the player leaves 360p on the first poll a full-quality type is clean.
+// Each test that names what 38.4.0 did failed on 38.4.0; each switch brings 38.4.0 back.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { source: script, loadChromium, testBrowsers } = require('./helpers.cjs');
+const { USHER, openFakeTwitch, segments, allLive } = require('./fake-twitch.cjs');
+const chromium = loadChromium();
+
+// The page's identity, as Twitch's own GraphQL requests carry it: the script reads it from them.
+const PAGE = { 'Client-ID': 'fixture', Authorization: 'OAuth fixture-viewer', 'Client-Integrity': 'fixture-integrity', 'Client-Session-Id': 'fixture-session',
+    'X-Device-Id': 'fixturepagedevice', 'Client-Version': 'fixture-version' };
+const showIdentity = fake => fake.page.evaluate(headers => fetch('https://gql.twitch.tv/gql', { method: 'POST', headers,
+    body: JSON.stringify({ operationName: 'FixtureQuery', variables: {} }) }).catch(() => {}), PAGE);
+// The backup access-token requests (the page's own GraphQL request has no player type), with their platform and headers.
+const backupTokens = state => state.gql.map((type, i) => ({ type, platform: state.gqlPlatforms[i], headers: state.gqlHeaders[i] })).filter(r => r.type);
+// The backup type whose playlist the player received: the one the fake served with the same segments.
+const typeServed = (state, text) => Object.entries(state.served)
+    .find(([url, body]) => url.includes('/backup-') && segments(body).join() === segments(text).join())?.[0].match(/\/backup-([a-z_]+)-/)?.[1];
+const FULL_QUALITY = ['mobile_feed', 'site', 'popout', 'mobile_web', 'embed'];
+// The backup media playlists the fake has served so far (a master alone is not a read).
+const backupReads = state => Object.keys(state.served).filter(url => url.includes('/backup-'));
+
+// Polls like the player until a console line written after `from` matches (the checks outside a break run on a poll).
+async function pollUntilLine(fake, pattern, from, ms = 6000) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+        if (fake.consoleLines.slice(from).some(l => pattern.test(l))) return;
+        await fake.poll();
+        await fake.pause(150);
+    }
+    assert.fail('console line ' + pattern + ' expected; console since then:\n' + fake.consoleLines.slice(from).join('\n'));
+}
+
+for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
+    test(`${name}: zero 360p (38.5.0)`, { timeout: 300000 }, async t => {
+        const browser = await chromium.launch({ executablePath, headless: true });
+        t.after(() => browser.close());
+        // The page shows its identity, then the player polls once; unless warm is false, the backups opened ahead at that
+        // poll are ready before the test goes on (a script without them waits 3 s for nothing: the tests check what they
+        // need). setup: changes to the fake before that first poll.
+        const open = async ({ storage = {}, setup = null, warm = true } = {}) => {
+            const fake = await openFakeTwitch(browser, script, { storage: { matteo12sa_debug: '1', ...storage } });
+            await showIdentity(fake);
+            if (setup) setup(fake.twitch.state);
+            assert.equal((await fake.poll()).key, 'fixture-playlist');
+            if (warm) await fake.waitForLine(/Backups kept ready: /, 3000);
+            return fake;
+        };
+
+        await t.test('backup tokens are asked as a viewer of its own, mobile_feed first as the Android app, each backup master a playback session of its own', async () => {
+            const fake = await open();
+            try {
+                const state = fake.twitch.state;
+                state.backupAds = true;
+                state.backupAdsTypes = ['site', 'popout', 'mobile_web', 'embed'];
+                state.mainAds = true;
+                const during = await fake.poll();
+                assert.ok(allLive(during.text), 'a clean backup reaches the player:\n' + during.text);
+                assert.equal(typeServed(state, during.text), 'mobile_feed', 'full quality, from mobile_feed');
+                await fake.expectLine(/^Pub bloquée, flux de secours : mobile_feed$/);
+                const tokens = backupTokens(state);
+                assert.equal(tokens[0]?.type, 'mobile_feed', 'mobile_feed asked first: ' + tokens.map(r => r.type).join());
+                for (const { type, platform, headers } of tokens) {
+                    for (const header of ['authorization', 'client-integrity', 'client-session-id']) {
+                        assert.equal(headers[header], undefined, type + ': no ' + header + ' of the page');
+                    }
+                    assert.ok(/^[a-z0-9]{32}$/.test(headers['x-device-id']), type + ': a device ID of its own: ' + headers['x-device-id']);
+                    assert.equal(headers['client-version'], PAGE['Client-Version'], type + ': the client version');
+                    assert.equal(platform, type === 'mobile_feed' || type === 'autoplay' ? 'android' : 'web', type + ' asked as ' + platform);
+                }
+                assert.equal(new Set(tokens.map(r => r.headers['x-device-id'])).size, 1, 'one device ID for every backup');
+                const masters = state.usher.filter(u => u.backup);
+                assert.ok(masters.length > 0, 'backup masters were asked');
+                for (const u of masters) {
+                    assert.ok(/^[0-9a-f]{32}$/.test(u.session) && u.session !== 'fixturepagesession', 'a playback session of its own: ' + u.session);
+                    assert.ok(u.p && u.p !== '4242', 'a p of its own: ' + u.p);
+                }
+                assert.equal(new Set(masters.map(u => u.session)).size, masters.length, 'each backup master its own session');
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        for (const refusal of [403, 'forbidden']) {
+            const what = refusal === 'forbidden' ? 'a token that may not watch (a stream for subscribers only)' : 'HTTP ' + refusal;
+            await t.test(`a backup token refused to a viewer of its own (${what}) is asked again with the page's identity, for that type`, async () => {
+                const fake = await open({ setup: state => { state.fail.anonymous = refusal; } });
+                try {
+                    const state = fake.twitch.state;
+                    state.mainAds = true;
+                    const during = await fake.poll();
+                    assert.ok(allLive(during.text), 'a clean backup reaches the player:\n' + during.text);
+                    await fake.expectLine(/Backup token \(mobile_feed\) refused to a viewer of its own/);
+                    // Each type: asked as a viewer of its own once, then with the page's identity.
+                    const tokens = backupTokens(state);
+                    for (const type of new Set(tokens.map(r => r.type))) {
+                        const auths = tokens.filter(r => r.type === type).map(r => r.headers['authorization'] || '');
+                        assert.equal(auths[0], '', type + ': asked as a viewer of its own first');
+                        assert.ok(auths.slice(1).length > 0 && auths.slice(1).every(a => a === PAGE.Authorization), type + ' then with the page\'s identity: ' + auths.join(', '));
+                    }
+                    assert.deepEqual(fake.pageErrors, []);
+                } finally { await fake.close(); }
+            });
+        }
+
+        await t.test('switched off (matteo12sa_backupAsOwnViewer = false): the page\'s identity and playback session, as in 38.4.0', async () => {
+            const fake = await open({ storage: { matteo12sa_backupAsOwnViewer: 'false' } });
+            try {
+                const state = fake.twitch.state;
+                state.mainAds = true;
+                assert.ok(allLive((await fake.poll()).text), 'a clean backup reaches the player');
+                const tokens = backupTokens(state);
+                assert.ok(tokens.length > 0 && tokens.every(r => r.headers['authorization'] === PAGE.Authorization && r.headers['x-device-id'] === PAGE['X-Device-Id']),
+                    'with the page\'s identity: ' + tokens.map(r => r.type + ' ' + r.headers['authorization']).join(', '));
+                const masters = state.usher.filter(u => u.backup);
+                assert.ok(masters.length > 0 && masters.every(u => u.session === 'fixturepagesession' && u.p === '4242'), 'the page\'s session: ' + masters.map(u => u.session).join(', '));
+            } finally { await fake.close(); }
+        });
+
+        await t.test('switched off (matteo12sa_mobileFeedBackup = false): mobile_feed is never asked, and with every web type carrying the ad the break goes to 360p', async () => {
+            const fake = await open({ storage: { matteo12sa_mobileFeedBackup: 'false' } });
+            try {
+                const state = fake.twitch.state;
+                state.backupAds = true;
+                state.backupAdsTypes = ['site', 'popout', 'mobile_web', 'embed'];
+                state.mainAds = true;
+                const during = await fake.poll();
+                assert.ok(allLive(during.text), 'a clean backup reaches the player');
+                assert.equal(typeServed(state, during.text), 'autoplay');
+                assert.ok(!state.gql.includes('mobile_feed'), 'asked: ' + backupTokens(state).map(r => r.type).join());
+            } finally { await fake.close(); }
+        });
+
+        await t.test('backups opened ahead: mobile_feed and site are opened before the break and never read before it; the break finds its backup without a new token', async () => {
+            const fake = await open();
+            try {
+                const state = fake.twitch.state;
+                await fake.expectLine(/Backups kept ready: mobile_feed opened; site opened$/);
+                assert.deepEqual(backupTokens(state).map(r => r.type), ['mobile_feed', 'site']);
+                for (let i = 0; i < 3; i++) {
+                    await fake.pause(250);
+                    await fake.poll();
+                }
+                assert.deepEqual(backupReads(state), [], 'no backup playlist read before the break');
+                const tokensBefore = state.gql.length;
+                state.mainAds = true;
+                const during = await fake.poll();
+                assert.ok(allLive(during.text), 'a clean backup reaches the player');
+                assert.equal(typeServed(state, during.text), 'mobile_feed');
+                assert.equal(state.gql.length, tokensBefore, 'no new token: ' + state.gql.slice(tokensBefore).join());
+                await fake.expectLine(/backup found in \d+ms \(warm cache\)/);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('a backup opened ahead is opened again after 8 min; the end of a break drops the backups it may have read, and new ones are opened ahead', async () => {
+            const fake = await open();
+            try {
+                const state = fake.twitch.state;
+                const tokensOf = type => state.gql.filter(asked => asked === type).length;
+                const feeds = tokensOf('mobile_feed');
+                const sites = tokensOf('site');
+                await fake.inWorker(() => {
+                    WarmBackupCheckMs = 200;
+                    for (const info of Object.values(StreamInfos)) info.BackupSessionStartedAt.site -= 9 * 60 * 1000;
+                });
+                let from = fake.consoleLines.length;
+                await pollUntilLine(fake, /Backups kept ready: site opened$/, from);
+                assert.equal(tokensOf('site'), sites + 1, 'a new token for site');
+                assert.equal(tokensOf('mobile_feed'), feeds, 'mobile_feed kept');
+                assert.deepEqual(backupReads(state), [], 'never read before the break');
+
+                state.mainAds = true;
+                const during = await fake.poll();
+                assert.ok(allLive(during.text), 'a clean backup reaches the player');
+                assert.equal(typeServed(state, during.text), 'mobile_feed');
+                assert.equal(tokensOf('mobile_feed'), feeds, 'the break found mobile_feed opened ahead');
+                state.mainAds = false;
+                from = fake.consoleLines.length;
+                assert.notEqual(await fake.pollUntilBreakEnds(), null, 'the break ends');
+                await pollUntilLine(fake, /Backups kept ready: mobile_feed opened; site opened$/, from);
+                assert.equal(tokensOf('mobile_feed'), feeds + 1, 'a new mobile_feed session after the break');
+                assert.equal(tokensOf('site'), sites + 2, 'a new site session after the break');
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('no backup opened ahead when Twitch\'s token says this viewer gets no ad (Turbo, subscription); the break still finds one', async () => {
+            const fake = await openFakeTwitch(browser, script, { storage: { matteo12sa_debug: '1' } });
+            try {
+                const state = fake.twitch.state;
+                const usher = new URL(USHER);
+                usher.searchParams.set('token', JSON.stringify({ hide_ads: true, show_ads: false, turbo: true }));
+                await fake.useMaster(usher.href);
+                for (let i = 0; i < 4; i++) {
+                    assert.equal((await fake.poll()).key, 'fixture-playlist');
+                    await fake.pause(250);
+                }
+                assert.deepEqual(backupTokens(state), [], 'no backup token');
+                assert.ok(!fake.consoleLines.some(l => /Backups kept ready/.test(l)), 'no check');
+                state.mainAds = true;
+                assert.ok(allLive((await fake.poll()).text), 'a clean backup reaches the player');
+            } finally { await fake.close(); }
+        });
+
+        await t.test('switched off (matteo12sa_warmBackups = false): no backup is opened before the break', async () => {
+            const fake = await open({ storage: { matteo12sa_warmBackups: 'false' }, warm: false });
+            try {
+                const state = fake.twitch.state;
+                for (let i = 0; i < 3; i++) {
+                    await fake.pause(250);
+                    await fake.poll();
+                }
+                assert.deepEqual(backupTokens(state), [], 'no backup token');
+                state.mainAds = true;
+                assert.ok(allLive((await fake.poll()).text), 'a clean backup reaches the player');
+                assert.ok(backupTokens(state).length > 0, 'the break opened its backup');
+            } finally { await fake.close(); }
+        });
+
+        // 38.4.0 put the 360p backup first on every poll once the full-quality types had shown the ad: they were never read
+        // again, and the player stayed at 360p to the end of the break.
+        for (const off of [false, true]) {
+            await t.test(off ? 'switched off (matteo12sa_fullQualityFirst = false): the break stays at 360p, as in 38.4.0'
+                : 'every full-quality type carries the ad: the break goes to 360p, and leaves it on the first poll mobile_feed is clean', async () => {
+                const fake = await open({ storage: off ? { matteo12sa_fullQualityFirst: 'false' } : {} });
+                try {
+                    const state = fake.twitch.state;
+                    state.backupAds = true;
+                    state.backupAdsTypes = FULL_QUALITY;
+                    state.mainAds = true;
+                    for (let i = 0; i < 2; i++) {
+                        const during = await fake.poll();
+                        assert.ok(allLive(during.text), 'poll ' + i + ': a clean backup reaches the player');
+                        assert.equal(typeServed(state, during.text), 'autoplay', 'poll ' + i);
+                    }
+                    state.backupAdsTypes = FULL_QUALITY.filter(type => type !== 'mobile_feed');
+                    const after = await fake.poll();
+                    assert.ok(allLive(after.text), 'a clean backup reaches the player');
+                    assert.equal(typeServed(state, after.text), off ? 'autoplay' : 'mobile_feed');
+                    assert.deepEqual(fake.pageErrors, []);
+                } finally { await fake.close(); }
+            });
+        }
+
+        // 38.4.0 asked the 360p backup first in the break after one it carried because every full-quality type had the
+        // ad (FastAutoplayFirstTry): a clean full-quality type was not even read.
+        await t.test('the break after one carried at 360p reads full quality first: site, clean this time, carries it (38.4.0: 360p again)', async () => {
+            const fake = await open();
+            try {
+                const state = fake.twitch.state;
+                state.backupAds = true;
+                state.backupAdsTypes = FULL_QUALITY;
+                state.mainAds = true;
+                for (let i = 0; i < 2; i++) assert.equal(typeServed(state, (await fake.poll()).text), 'autoplay', 'first break, poll ' + i);
+                state.mainAds = false;
+                state.backupAds = false;
+                assert.notEqual(await fake.pollUntilBreakEnds(), null, 'the first break ends');
+                // Right after a reload, a break probes one type and keeps it even with ads (PlayerReloadMinimalRequestsTime,
+                // 1.5 s): the next break comes later, as on Twitch.
+                await fake.pause(2000);
+                await fake.poll();
+                state.backupAds = true;
+                state.backupAdsTypes = FULL_QUALITY.filter(type => type !== 'site');
+                state.mainAds = true;
+                const during = await fake.poll();
+                assert.ok(allLive(during.text), 'a clean backup reaches the player');
+                assert.equal(typeServed(state, during.text), 'site', 'second break');
+            } finally { await fake.close(); }
+        });
+    });
+}

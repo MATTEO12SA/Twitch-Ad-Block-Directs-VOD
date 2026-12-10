@@ -1,0 +1,384 @@
+'use strict';
+
+// 39.0.0, the live-number table, end to end in a real browser against the fake Twitch (fake-twitch.cjs), worker side.
+// Twitch numbers each live segment once for the whole broadcast (#EXT-X-TWITCH-LIVE-SEQUENCE), the same on every
+// session; from a stream's first ad on, the player gets a playlist written from a table of these numbers (the page's
+// segment, a backup's when the ad took its place, a blank video when no stream has it). The idea is scamorza/
+// TwitchAdBlock's "live-sequence ledger" (MIT licence), read, not copied. The fake switches the table off unless a test
+// asks for it: every test here sets matteo12sa_liveTable = 'true'.
+// What the player must get, whatever the backups carry: no ad it plays (each new segment it downloads, and each one
+// announced ahead in a playlist the engine wrote, is live video or the engine's blank), each listed segment under its own
+// number (MEDIA-SEQUENCE + index = the segment's number, the fake's offset being 0), a numbering that never goes back, one
+// discontinuity domain per segment, and no reload but the page's end-of-break check. With a clean stream for every
+// moment: nothing a stream listed as live is skipped. Each deliberate bug of the table in mutants.cjs is seen here.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { source: script, loadChromium, testBrowsers } = require('./helpers.cjs');
+const { openFakeTwitch, segments, prefetches, sequenceOf } = require('./fake-twitch.cjs');
+const chromium = loadChromium();
+const numberOf = u => Number(u.match(/-(\d+)\.(?:ts|mp4)/)?.[1]);
+const mark = u => (u.includes('/ad-') ? 'A' : 'L') + numberOf(u);
+
+// Polls like the player: `steps` polls `stepMs` apart, changing the fake with `at[i]` before poll i. Downloads what a
+// player would: the listed segments above the highest number it has, and the ones announced ahead in a playlist the
+// engine rewrote. Every body the fake serves is logged (live numbers any stream listed).
+async function run(fake, { steps, stepMs = 400, at = {} }) {
+    const state = fake.twitch.state;
+    const servedLog = [];
+    state.served = new Proxy(state.served, { set(target, key, value) { servedLog.push(value); target[key] = value; return true; } });
+    const from = await fake.messageCount();
+    const rows = [];
+    let maxSeen = -1;
+    for (let i = 0; i < steps; i++) {
+        if (at[i]) at[i](state);
+        await fake.pause(stepMs);
+        const got = await fake.poll();
+        const text = got.text || '';
+        const twitch = state.served[got.url] || '';
+        const seq = sequenceOf(text);
+        const listed = segments(text);
+        const fresh = listed.filter((u, k) => seq + k > maxSeen);
+        if (listed.length) maxSeen = Math.max(maxSeen, seq + listed.length - 1);
+        const ahead = text !== twitch ? prefetches(text).filter(u => u.includes('/ad-')) : [];
+        const downloaded = fresh.length || ahead.length ? await fake.download([...fresh, ...ahead]) : [];
+        rows.push({ i, text, twitch, seq, numbers: listed.map(numberOf), downloaded, rewritten: text !== twitch });
+    }
+    const messages = await fake.messages(from);
+    const live = new Set(servedLog.flatMap(body => segments(body).filter(u => u.includes('/live-')).map(numberOf)));
+    const detail = rows.map(r => r.i + ' twitch ' + segments(r.twitch).map(mark).join(' ') + ' | player ' + r.seq + ': ' + segments(r.text).map(mark).join(' ') +
+        ' | ahead ' + prefetches(r.text).map(mark).join(' ') +
+        ' | got ' + r.downloaded.map(d => (d.type === 'video/mp2t' ? (d.url.includes('/ad-') ? 'P' : 'V') : 'b')).join('')).join('\n') +
+        '\nmessages: ' + JSON.stringify(messages.map(m => m.key + (m.hasAds === undefined ? '' : ':' + m.hasAds))) + '\nconsole:\n' + fake.consoleLines.join('\n');
+    return { rows, messages, live, detail };
+}
+// For the player, a position (MEDIA-SEQUENCE + index) names one segment for good: a segment never moves, a position
+// never changes segment, and live video in position order never goes back (nothing replayed). Returns the highest
+// number listed.
+function assertClean(r) {
+    let previous = -1, maxListed = -1;
+    const urlAt = new Map(), positionOf = new Map(), cutsAt = new Map();
+    for (const row of r.rows) {
+        // HLS: a segment stays in one discontinuity domain (EXT-X-DISCONTINUITY-SEQUENCE + the cuts before it) at every poll.
+        if (row.rewritten) {
+            let domain = Number(row.text.match(/#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)/)?.[1] || 0), position = row.seq;
+            for (const line of row.text.split('\n')) {
+                if (line.startsWith('#EXT-X-DISCONTINUITY') && !line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE')) domain++;
+                else if (line && line[0] !== '#') {
+                    assert.equal(cutsAt.get(position) ?? domain, domain, 'position ' + position + ' changed discontinuity domain at poll ' + row.i + '\n' + row.text + '\n' + r.detail);
+                    cutsAt.set(position++, domain);
+                }
+            }
+        }
+        const ad = row.downloaded.find(d => d.url.includes('/ad-') && d.type === 'video/mp2t');
+        assert.ok(!ad, 'the player got an ad segment at poll ' + row.i + ' (' + ad?.url + ')\n' + r.detail);
+        if (!row.numbers.length) continue;
+        assert.ok(row.seq >= previous, 'MEDIA-SEQUENCE went back at poll ' + row.i + '\n' + r.detail);
+        previous = row.seq;
+        segments(row.text).forEach((u, k) => {
+            const position = row.seq + k;
+            assert.equal(urlAt.get(position) ?? u, u, 'position ' + position + ' changed segment at poll ' + row.i + '\n' + r.detail);
+            assert.equal(positionOf.get(u) ?? position, position, 'segment ' + mark(u) + ' moved at poll ' + row.i + '\n' + r.detail);
+            urlAt.set(position, u);
+            positionOf.set(u, position);
+        });
+        maxListed = Math.max(maxListed, row.numbers[row.numbers.length - 1]);
+    }
+    let lastLive = -1;
+    for (const position of [...urlAt.keys()].sort((a, b) => a - b)) {
+        const u = urlAt.get(position);
+        if (!u.includes('/live-')) continue;
+        assert.ok(numberOf(u) > lastLive, 'live ' + numberOf(u) + ' after live ' + lastLive + ' (replayed) at position ' + position + '\n' + r.detail);
+        lastLive = numberOf(u);
+    }
+    // The end-of-break check of the page ('post-ad') is no reload: it reloads only a player 7 s behind live or stuck.
+    assert.ok(!r.messages.some(m => m.key === 'ReloadPlayer' && m.kind !== 'post-ad'), 'no reload\n' + r.detail);
+    return maxListed;
+}
+// The page's playlist sets the pace: the player is never given a number the page has not listed yet, live or ad (the
+// fake numbers its ad segments as the moments they take). Run ahead of it on a backup, the player waited for the page
+// once the backup was let go, and stayed on a 360p backup after the ad (the bench on Twitch, 9 Dec 2026).
+function assertPaced(r) {
+    let edge = -Infinity;
+    for (const row of r.rows) {
+        const own = segments(row.twitch).map(numberOf);
+        if (own.length) edge = Math.max(edge, ...own);
+        if (!row.numbers.length || edge === -Infinity) continue;
+        const given = row.numbers[row.numbers.length - 1];
+        assert.ok(given <= edge, 'number ' + given + ' given at poll ' + row.i + ', the page has listed up to ' + edge + '\n' + r.detail);
+    }
+}
+// Every number some stream listed as live, from the first given to the player to the last, was given as live video.
+function assertNothingSkipped(r) {
+    const given = new Map();
+    for (const row of r.rows) segments(row.text).forEach(u => given.set(numberOf(u), u.includes('/live-')));
+    const numbers = [...given.keys()];
+    const lo = Math.min(...numbers), hi = Math.max(...numbers);
+    for (const n of r.live) if (n >= lo && n <= hi) assert.ok(given.get(n) === true, 'number ' + n + ' was live in a stream but not given as live video\n' + r.detail);
+}
+
+for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
+    test(`${name}: live-number table (39.0.0)`, { timeout: 300000 }, async t => {
+        const browser = await chromium.launch({ executablePath, headless: true });
+        t.after(() => browser.close());
+        const open = (storage = {}) => openFakeTwitch(browser, script, { storage: { matteo12sa_debug: '1', matteo12sa_liveTable: 'true', ...storage } });
+
+        await t.test('before any ad, the page\'s playlist passes untouched', async () => {
+            const fake = await open();
+            try {
+                for (let i = 0; i < 3; i++) {
+                    const got = await fake.poll();
+                    assert.equal(got.text, fake.twitch.state.served[got.url]);
+                }
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('a midroll with clean backups: no ad, nothing skipped, the numbering goes on, no reload; mobile_feed fills the ad\'s numbers', async () => {
+            const fake = await open();
+            try {
+                const r = await run(fake, { steps: 16, at: { 3: s => { s.mainAds = true; }, 10: s => { s.mainAds = false; } } });
+                assertClean(r);
+                assertNothingSkipped(r);
+                assertPaced(r);
+                await fake.expectLine(/^Pub détectée sur /);
+                await fake.expectLine(/^Pub bloquée, flux de secours : mobile_feed$/);
+                await fake.expectLine(/^Fin de la pub \(\d+ s de blocage\)$/);
+                assert.ok(!fake.consoleLines.some(l => /^Aucun flux/.test(l)), 'no blank needed\n' + r.detail);
+                const last = r.messages.filter(m => m.key === 'UpdateAdBlockBanner').pop();
+                assert.equal(last.hasAds, false, 'banner off at the end\n' + r.detail);
+                // A break the backups carried whole ends with the page's check, which moves a player behind live ahead.
+                assert.equal(r.messages.filter(m => m.key === 'ReloadPlayer' && m.kind === 'post-ad').length, 1, 'one end-of-break check\n' + r.detail);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('every full-quality backup carries the ad: 360p fills it (autoplay), then the page\'s own quality again with no reload', async () => {
+            const fake = await open();
+            try {
+                const r = await run(fake, { steps: 16, at: { 3: s => { s.backupAds = true; s.backupAdsTypes = ['mobile_feed', 'site', 'popout', 'mobile_web', 'embed']; s.mainAds = true; }, 10: s => { s.mainAds = false; } } });
+                assertClean(r);
+                assertNothingSkipped(r);
+                assertPaced(r);
+                // The 360p backup's segments are cut from the page's (EXT-X-DISCONTINUITY).
+                assert.ok(r.rows.some(row => row.rewritten && /^#EXT-X-DISCONTINUITY$/m.test(row.text)), 'a cut between the page\'s segments and the backup\'s\n' + r.detail);
+                await fake.expectLine(/^Aucun flux propre en qualité source, passage en 360p$/);
+                await fake.expectLine(/^Fin de la pub/);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('every backup carries the ad, 360p too: blank video, never an ad, then the live stream with no reload', async () => {
+            const fake = await open();
+            try {
+                const r = await run(fake, { steps: 26, at: { 3: s => { s.backupAds = true; s.mainAds = true; }, 12: s => { s.mainAds = false; } } });
+                const maxListed = assertClean(r);
+                assert.ok(r.rows.slice(13).some(row => row.downloaded.some(d => d.url.includes('/live-') && d.type === 'video/mp2t')), 'live video after the ad\n' + r.detail);
+                assert.ok(maxListed >= numberOf(segments(r.rows[r.rows.length - 1].twitch).pop()) - 1, 'at the live edge at the end\n' + r.detail);
+                await fake.expectLine(/^Aucun flux de secours sans pub/);
+                await fake.expectLine(/^Fin de la pub/);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('Twitch\'s December format (finished ads kept listed 32 s, every backup clean): no ad, nothing skipped, no reload; the live look-ahead is given while the finished ad is still listed', async () => {
+            const fake = await open();
+            try {
+                const state = fake.twitch.state;
+                await fake.poll();
+                const base = state.seq + 1;
+                state.heldBreak = { ads: [[base + 6, 8]], hold: 12, backups: false, marker: true };
+                const r = await run(fake, { steps: 30, stepMs: 300 });
+                state.heldBreak = null;
+                assertClean(r);
+                assertNothingSkipped(r);
+                await fake.expectLine(/^Fin de la pub/);
+                assert.ok(!fake.consoleLines.some(l => /^Aucun flux/.test(l)), 'no blank needed\n' + r.detail);
+                // After the ad, while Twitch still lists it, the page's look-ahead is the live stream's and is given on: without
+                // it the player had none for 25 s and stopped 2 s to rebuffer (the bench on Twitch, 9 Dec 2026). From the third
+                // poll after the break's end: the look-ahead picked in the break may still be given just after it.
+                const firstLive = base + 14;
+                const endAt = r.rows.findIndex(row => segments(row.twitch).filter(u => u.includes('/live-') && numberOf(u) >= firstLive).length >= 2);
+                const held = r.rows.slice(endAt + 3).filter(row => row.rewritten && /CLASS="twitch-stitched-ad"/.test(row.twitch));
+                assert.ok(endAt > 0 && held.length > 0, 'polls after the break\'s end with the finished ad still listed\n' + r.detail);
+                assert.ok(held.some(row => prefetches(row.text).length > 0), 'the live look-ahead, while Twitch still lists the finished ad\n' + r.detail);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('the same, every backup carrying the same held break: blank video, never an ad, the live stream comes back as soon as it runs again', async () => {
+            const fake = await open();
+            try {
+                const state = fake.twitch.state;
+                await fake.poll();
+                const base = state.seq + 1;
+                state.heldBreak = { ads: [[base + 6, 8]], hold: 12, backups: true, marker: true };
+                const r = await run(fake, { steps: 36, stepMs: 300 });
+                state.heldBreak = null;
+                assertClean(r);
+                // The first live segment after the ad reaches the player within 2 polls of Twitch listing it.
+                const firstLive = base + 14;
+                const listedAt = r.rows.findIndex(row => segments(row.twitch).some(u => u.includes('/live-') && numberOf(u) >= firstLive));
+                const givenAt = r.rows.findIndex(row => row.numbers.some(n => n >= firstLive));
+                assert.ok(listedAt > 0 && givenAt >= 0 && givenAt <= listedAt + 2, 'live after the ad: listed by Twitch at poll ' + listedAt + ', given at poll ' + givenAt + '\n' + r.detail);
+                // Once Twitch lists 2 live segments after the ad (the break's end), the blank video leaves the playlist: the
+                // player, held on it, goes straight to the live stream (on Twitch it kept the frozen picture 4 s more).
+                const endAt = r.rows.findIndex(row => segments(row.twitch).filter(u => u.includes('/live-') && numberOf(u) >= firstLive).length >= 2);
+                assert.ok(endAt > 0 && r.rows.slice(endAt, endAt + 2).some(row => row.numbers.length && segments(row.text).every(u => u.includes('/live-')) && row.numbers[0] >= firstLive),
+                    'only live video after the break\'s end (poll ' + endAt + ')\n' + r.detail);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('an ad announced ahead and read twice (the player polls faster than Twitch adds segments): its first segments, named ahead under live numbers, never reach the player', async () => {
+            const fake = await open();
+            try {
+                const state = fake.twitch.state;
+                const first = await fake.poll();
+                const base = state.seq + 1;
+                state.heldBreak = { ads: [[base + 6, 8]], hold: 12, backups: false, marker: true };
+                // A slow backup (4 s): a backup's look-ahead, picked first, would stand for the ad's numbers and hide the
+                // page's. Without it, the page's is the only one the table could give.
+                state.backupDelayMs = 4000;
+                // The playlist that announces the ad: its marker, live segments only, the ad's first segments named ahead.
+                // Read once more on the next poll, the break has already started: the cleaning of its first poll is past.
+                const announces = body => /CLASS="twitch-stitched-ad"/.test(body) && !/^#EXTINF:[^\n]*Amazon/m.test(body);
+                let again = null;
+                const at = {};
+                for (let i = 1; i < 16; i++) {
+                    at[i] = s => {
+                        const body = s.served[first.url];
+                        if (again === null && body && announces(body)) {
+                            again = i;
+                            s.nextMainBody = body;
+                        }
+                    };
+                }
+                const r = await run(fake, { steps: 16, stepMs: 300, at });
+                state.heldBreak = null;
+                assert.ok(again !== null, 'the announcement was read twice\n' + r.detail);
+                assert.ok(prefetches(r.rows[again].twitch).some(u => u.includes('/ad-')), 'the page\'s playlist names the ad ahead\n' + r.detail);
+                assertClean(r);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('after a break, no look-ahead the page did not announce (a channel without low latency): a backup\'s is given only in a break', async () => {
+            const fake = await open();
+            try {
+                // From poll 11 the page's playlists have no look-ahead (fake-twitch.cjs: mainLookAhead), while the backup,
+                // still read 20 s after the break, has its own.
+                const r = await run(fake, { steps: 20, at: { 3: s => { s.mainAds = true; }, 9: s => { s.mainAds = false; }, 11: s => { s.mainLookAhead = false; } } });
+                fake.twitch.state.mainLookAhead = true;
+                assertClean(r);
+                const late = r.rows.slice(14);
+                assert.ok(late.every(row => !prefetches(row.twitch).length), 'the page\'s playlists have no look-ahead\n' + r.detail);
+                assert.ok(late.every(row => !prefetches(row.text).length), 'no look-ahead given out of the break\n' + r.detail);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('a look at another quality left without the ad (the page\'s 360p, read 1 s into the ad) does not end the break', async () => {
+            const fake = await open();
+            try {
+                const state = fake.twitch.state;
+                const polls = async count => { for (let i = 0; i < count; i++) { await fake.pause(400); await fake.poll(); } };
+                const ends = () => fake.consoleLines.filter(l => /^Fin de la pub/.test(l)).length;
+                await polls(3);
+                state.mainAds = true;
+                await polls(3);
+                // As on Twitch (the bench, 9 Dec 2026): the player reads the page's 360p once, clean, then its own quality again.
+                state.mainAds = false;
+                await fake.useVariant('-360p30.');
+                await polls(1);
+                state.mainAds = true;
+                await fake.useVariant('-chunked.');
+                await polls(4);
+                await fake.pause(300);
+                assert.equal(ends(), 0, 'the break ended on the look at the 360p:\n' + fake.consoleLines.join('\n'));
+                state.mainAds = false;
+                await polls(3);
+                await fake.expectLine(/^Fin de la pub/);
+                await fake.pause(300);
+                assert.equal(ends(), 1, 'one end of the break:\n' + fake.consoleLines.join('\n'));
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('an opening ad (the first playlist is all ads): the backup is waited for, the player never gets an ad', async () => {
+            const fake = await open();
+            try {
+                fake.twitch.state.mainAds = true;
+                const r = await run(fake, { steps: 8, at: { 5: s => { s.mainAds = false; } } });
+                assertClean(r);
+                assert.ok(r.rows[0].numbers.length > 0, 'something to play from the first poll\n' + r.detail);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('an opening ad with every backup carrying it: blank video, never an ad, then the live stream', async () => {
+            const fake = await open();
+            try {
+                fake.twitch.state.mainAds = true;
+                fake.twitch.state.backupAds = true;
+                const r = await run(fake, { steps: 14, at: { 8: s => { s.mainAds = false; } } });
+                assertClean(r);
+                assert.ok(r.rows.slice(9).some(row => row.downloaded.some(d => d.url.includes('/live-') && d.type === 'video/mp2t')), 'live video after the ad\n' + r.detail);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('an HEVC player (1440p of an enhanced channel): the backup\'s HEVC variant fills the ad, no reload', async () => {
+            const fake = await open();
+            try {
+                fake.twitch.state.enhanced = true;
+                await fake.useVariant('-1440p60.');
+                const r = await run(fake, { steps: 12, at: { 3: s => { s.mainAds = true; }, 8: s => { s.mainAds = false; } } });
+                assertClean(r);
+                assertNothingSkipped(r);
+                await fake.expectLine(/Live table: backup mobile_feed at 2560x1440/);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('an HEVC player, every backup carrying the ad: the player goes to AVC before any blank video (the blank is AVC)', async () => {
+            const fake = await open();
+            try {
+                fake.twitch.state.enhanced = true;
+                await fake.useVariant('-1440p60.');
+                const r = await run(fake, { steps: 12, at: { 3: s => { s.backupAds = true; s.mainAds = true; } } });
+                // Not assertClean: its one allowed reload is the end-of-break check, and here the player is reloaded in AVC
+                // (as 38.5.0 did at every break on HEVC or AV1): an AVC blank stops an HEVC decoder (Error #3000 or #4000,
+                // noted by scamorza/TwitchAdBlock and ryanbr/TwitchAdSolutions, MIT licence).
+                const reloads = r.messages.filter(m => m.key === 'ReloadPlayer');
+                assert.equal(reloads.length, 1, 'one reload, to AVC\n' + r.detail);
+                assert.equal(reloads[0].kind, undefined, 'a full reload\n' + r.detail);
+                // The HEVC player never gets a blank segment (an ad segment's address, answered with blank AVC video).
+                for (const row of r.rows) assert.ok(!segments(row.text).some(u => u.includes('/ad-')), 'blank video given to the HEVC player at poll ' + row.i + '\n' + r.detail);
+                await fake.expectLine(/Live table: .* for a hevc player — it is reloaded in AVC/);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('backups kept ready are never read before the break (token and master only)', async () => {
+            const fake = await open();
+            try {
+                const state = fake.twitch.state;
+                for (let i = 0; i < 3; i++) { await fake.poll(); await fake.pause(300); }
+                await fake.expectLine(/Backups kept ready \(token and master, playlist not read\)/, 5000);
+                assert.equal(Object.keys(state.served).filter(u => u.includes('/backup-')).length, 0, 'a backup playlist was read before the break');
+                assert.ok(state.usher.some(u => u.backup), 'a backup master was opened ahead');
+            } finally { await fake.close(); }
+        });
+
+        await t.test('switched off (matteo12sa_liveTable = false): the 38.5.0 engine, which gives the backup\'s own playlist', async () => {
+            const fake = await open({ matteo12sa_liveTable: 'false' });
+            try {
+                await fake.poll();
+                fake.twitch.state.mainAds = true;
+                const got = await fake.poll();
+                const backupBody = Object.entries(fake.twitch.state.served).find(([u, body]) => u.includes('/backup-') && segments(body).join() === segments(got.text).join());
+                assert.ok(backupBody, 'the player got a backup playlist as served:\n' + got.text);
+            } finally { await fake.close(); }
+        });
+    });
+}

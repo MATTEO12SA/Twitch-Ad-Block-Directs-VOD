@@ -11,11 +11,14 @@ const { spawnSync } = require('node:child_process');
 
 const scriptPath = path.join(__dirname, '..', '..', 'vaft.user.js');
 const NODE_FILES = ['tests/release.test.cjs', 'tests/engine.test.cjs', 'tests/vod.test.cjs', 'tests/client-ads.test.cjs', 'tests/alarm.test.cjs'];
-// Quickest first: each mutant stops at the first file that sees it.
-const BROWSER_FILES = ['tests/live-engine.cjs', 'tests/live-faults.cjs', 'tests/native-xhr.cjs', 'tests/held-break.cjs', 'tests/page-player.cjs'];
+// Quickest first: each mutant stops at the first file that sees it. The page side is in four files since 9 Dec 2026
+// (one file of about 11 min before): a mutant the first of them sees no longer waits for the other three.
+const BROWSER_FILES = ['tests/live-engine.cjs', 'tests/live-faults.cjs', 'tests/native-xhr.cjs', 'tests/held-break.cjs', 'tests/zero-360p.cjs',
+    'tests/page-player-mark.cjs', 'tests/page-player-end.cjs', 'tests/page-player-end-2.cjs', 'tests/page-player.cjs', 'tests/live-table.cjs'];
 
-// [id, what the bug does, [[text in the script, replacement, which occurrence], ...]]. Without an occurrence number,
-// the text must appear exactly once.
+// [id, what the bug does, [[text in the script, replacement, which occurrence], ...], files tried first]. Without an
+// occurrence number, the text must appear exactly once. Files tried first (optional): where the bug's code runs, when no
+// other file runs it (live-table.cjs, the one file with the table on): the others come after, in their usual order.
 const MUTANTS = [
     // Live engine, in the player's worker.
     ['detection-off', 'aucune pub n\'est jamais détectée', [['return AdSignifiers.some((s) => s && textStr.includes(s));', 'return false;']]],
@@ -124,6 +127,34 @@ const MUTANTS = [
     ['avance-apres-retrait', 'après une pub dont les segments ont été retirés, la page n\'est pas prévenue de ne pas avancer', [['const keepPlace = hadStrippedSegments || blanksThisBreak > 0 || totalAllStrippedPolls > 0;', 'const keepPlace = !hadStrippedSegments && (blanksThisBreak > 0 || totalAllStrippedPolls > 0);']]],
     ['avance-message-perdu', 'la page ne lit pas la consigne de ne pas avancer', [['e.data.kind, false, e.data.keepPlace === true);', 'e.data.kind, false, false);']]],
     ['qualite-annoncee-fausse', 'la console annonce 360p quand le flux de secours donne du 160p', [["passage en ' + autoplayQuality", "passage en 360p'"]]],
+    // 38.5.0, "zero 360p" (zero-360p.cjs).
+    ['secours-avec-identite', 'les jetons de secours sont demandés avec l\'identité de la page (comme la 38.4.0)', [['if (!BackupAsOwnViewer || Date.now() - (AnonymousRefusedAt[playerType] || 0)', 'if (true || Date.now() - (AnonymousRefusedAt[playerType] || 0)']]],
+    ['secours-compte-envoye', 'le compte de la page part avec les jetons demandés comme un spectateur à part', [["'X-Device-Id': BackupDeviceID,", "'X-Device-Id': BackupDeviceID,\n            'Authorization': AuthorizationHeader,"]]],
+    ['secours-meme-seance', 'les flux de secours gardent la séance de lecture de la page', [["        if (BackupAsOwnViewer) {\n            urlInfo.searchParams.set('play_session_id',", "        if (false) {\n            urlInfo.searchParams.set('play_session_id',"]]],
+    ['refus-sans-repli', 'un jeton refusé au spectateur à part n\'est pas redemandé avec l\'identité de la page', [['            return gqlRequest(body, false);\n        });', '            return new Response(text, { status: response.status || 500 });\n        });']]],
+    ['refus-jeton-interdit-accepte', 'un jeton qui ne peut pas regarder (direct pour abonnés) est gardé', [['if (spat && !forbidden) {', 'if (spat) {']]],
+    ['refus-tous-types', 'un refus pour un type fait passer tous les types à l\'identité de la page', [['            AnonymousRefusedAt[playerType] = Date.now();', "            for (const type of [...BackupPlayerTypes, 'autoplay']) AnonymousRefusedAt[type] = Date.now();"]]],
+    ['mobile-feed-en-web', 'mobile_feed est demandé comme le site web, pas comme l\'application Android', [["platform: playerType == 'autoplay' || playerType == 'mobile_feed' ? 'android' : 'web'", "platform: playerType == 'autoplay' ? 'android' : 'web'"]]],
+    ['mobile-feed-retire', 'mobile_feed n\'est plus un flux de secours de la pub', [["            'mobile_feed',//Source, Android app\n", '']]],
+    ['interrupteur-mobile-feed-perdu', 'la liste des flux de secours de la page n\'arrive pas au Worker (interrupteur sans effet)', [['                    BackupPlayerTypes = ${JSON.stringify(BackupPlayerTypes)};', '']]],
+    ['interrupteur-anonyme-perdu', 'l\'interrupteur du spectateur à part n\'arrive pas au Worker', [['                    BackupAsOwnViewer = ${BackupAsOwnViewer};', '']]],
+    ['secours-froids', 'les flux de secours ne sont plus ouverts avant la pub', [['        if (!haveAdTags && !streamInfo.IsShowingAd) keepBackupsReady(streamInfo, realFetch);\n', '']]],
+    ['secours-chaud-lu', 'un flux ouvert d\'avance est lu avant la pub (comme le premier essai de la 38.5.0)', [["report.push(playerType + ' opened');", "await fetchPlaylistWithin(realFetch, getStreamUrlForResolution(masterText, Object.values(streamInfo.Urls)[0])); report.push(playerType + ' opened');"]]],
+    ['secours-garde-apres-pause', 'la fin de la pub garde les flux de secours qu\'elle a pu lire', [['if (WarmBackupTypes.length) streamInfo.BackupEncodingsM3U8Cache = [];', '']]],
+    ['secours-chaud-jamais-rouvert', 'un flux ouvert d\'avance n\'est jamais rouvert (8 min)', [['if (streamInfo.BackupEncodingsM3U8Cache[playerType] && Date.now() - (streamInfo.BackupSessionStartedAt[playerType] || 0) <= WarmBackupMaxAgeMs) continue;', 'if (streamInfo.BackupEncodingsM3U8Cache[playerType]) continue;']]],
+    ['secours-chaud-turbo', 'les flux sont ouverts d\'avance même quand Twitch dit que ce spectateur n\'a pas de pub', [['streamInfo.ViewerAdFree = tokenInfo.hide_ads === true || tokenInfo.show_ads === false;', 'streamInfo.ViewerAdFree = false;']]],
+    ['360p-devant', 'le 360p passe devant la qualité normale dès qu\'elle a montré une pub (comme la 38.4.0)', [["if (streamInfo.LoggedBackupAdsByType.has(t) || (FullQualityFirst && t === 'autoplay')) contam.push(t);", 'if (streamInfo.LoggedBackupAdsByType.has(t)) contam.push(t);']]],
+    ['360p-rapide', 'la pub suivante commence par le 360p (FastAutoplayFirstTry, comme la 38.4.0)', [['if (FastAutoplayFirstTry && !FullQualityFirst && streamInfo.LastBreakAllSourceAdLaden', 'if (FastAutoplayFirstTry && streamInfo.LastBreakAllSourceAdLaden']]],
+    // 39.0.0, the live-number table (live-table.cjs, the one file that switches it on: tried first).
+    ['table-sans-rythme', 'la table donne au lecteur des numéros que la page n\'a pas encore listés (le flux de secours mène le rythme)', [['const cap = lane.mainEdge;', 'const cap = null;']], ['tests/live-table.cjs']],
+    ['table-sans-coupure', 'pas de coupure (EXT-X-DISCONTINUITY) entre les segments de deux flux', [['if (cut || (newMap && lastMap !== undefined)) lines.push(', 'if (newMap && lastMap !== undefined) lines.push(']], ['tests/live-table.cjs']],
+    ['table-sans-saut', 'après une pub à vidéo vide, les numéros vides restent dans la playlist : le lecteur garde l\'image figée au lieu d\'aller droit au direct', [["if (lane.pick.get(first - 1) === 'blank') lane.skipTo = first;", 'void first;']], ['tests/live-table.cjs']],
+    ['table-sans-controle-fin', 'une pub portée entière par les flux de secours finit sans le contrôle de la page (post-ad)', [["After blank video the player keeps its place (see skipTo).\n            postMessage({ key: 'ReloadPlayer', kind: 'post-ad'", "After blank video the player keeps its place (see skipTo).\n            void ({ key: 'ReloadPlayer', kind: 'post-ad'"]], ['tests/live-table.cjs']],
+    ['table-autre-qualite-ignoree', 'un coup d\'œil à une autre qualité sans pub termine la pub', [['const otherInBreak = Object.values(streamInfo.TableLanes)', 'const otherInBreak = false && Object.values(streamInfo.TableLanes)']], ['tests/live-table.cjs']],
+    ['table-annonces-pub-prises', 'pendant une pub, les annonces d\'avance de la page entrent dans la table (elles peuvent nommer la pub sous des numéros du direct)', [['(item.hint && tableInBreak(parsed))', '(item.hint && false)']], ['tests/live-table.cjs']],
+    ['table-annonces-refusees-apres-pub', 'après la pub, tant que Twitch la liste encore, les annonces d\'avance du direct sont refusées (le lecteur n\'en a plus pendant 25 s)', [['(item.hint && tableInBreak(parsed))', '(item.hint && parsed.hasAds)']], ['tests/live-table.cjs']],
+    ['table-annonce-secours-hors-pub', 'hors pub, l\'annonce d\'avance d\'un flux de secours est donnée au lecteur', [['if (!hint.main && !lane.breakActive) break;', 'void 0;']], ['tests/live-table.cjs']],
+    ['table-hevc-vide-avc', 'chaîne HEVC ou AV1 dont tous les flux de secours ont la pub : la vidéo vide (AVC) est donnée au décodeur HEVC au lieu de passer le lecteur en AVC', [["if (allowBlank && tableMoveToAvc(streamInfo, lane, 'blank video')) allowBlank = false;", '']], ['tests/live-table.cjs']],
     // VOD module.
     ['vod-rien-bloque', 'plus aucune pub VOD n\'est bloquée', [['if (params.get(\'rt\') !== \'vast3\' || !', 'if (true || params.get(\'rt\') !== \'vast3\' || !']]],
     ['vod-midroll-oublie', 'les mid-rolls VOD passent', [['![\'preroll\', \'midroll\'].includes(params.get(\'bp\'))', '![\'preroll\'].includes(params.get(\'bp\'))']]],
@@ -145,7 +176,7 @@ const files = nodeOnly ? NODE_FILES : [...NODE_FILES, ...BROWSER_FILES.filter(f 
 const original = fs.readFileSync(scriptPath, 'utf8').replace(/\r\n/g, '\n');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vaft-mutants-'));
 // TAP output, whose "not ok N - name" lines name each failing check (Node's default output changes between versions).
-// page-player.cjs alone takes about 11 min since 38.4.0: 30 min before a file is given up.
+// The longest file takes about 3 min (page-player*.cjs, split on 9 Dec 2026): 30 min before a file is given up.
 const runFile = (testFile, script) => spawnSync(process.execPath, ['--test', '--test-reporter=tap', testFile], {
     cwd: __dirname, encoding: 'utf8', timeout: 1800000,
     env: { ...process.env, VAFT_TEST_SCRIPT: script, VAFT_TEST_MUTANT: '1' }
@@ -163,7 +194,7 @@ for (const testFile of files) {
     }
 }
 const results = [];
-for (const [id, what, pairs] of MUTANTS) {
+for (const [id, what, pairs, first = []] of MUTANTS) {
     if (only.length && !only.includes(id)) continue;
     let mutated = original;
     let problem = '';
@@ -180,7 +211,7 @@ for (const [id, what, pairs] of MUTANTS) {
     if (problem) { results.push({ id, what, killers: [], problem }); console.log('?? ' + id + ' : ' + problem); continue; }
     const killers = [];
     let unclear = '';
-    for (const testFile of files) {
+    for (const testFile of [...first.filter(f => files.includes(f)), ...files.filter(f => !first.includes(f))]) {
         const run = runFile(testFile, file);
         if (run.status !== 0) {
             // Seen only when a named check failed: a file that crashed or ran past its time says nothing about the bug.

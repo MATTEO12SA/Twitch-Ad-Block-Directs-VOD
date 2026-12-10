@@ -116,10 +116,33 @@ const grab = name => legacySource.match(new RegExp('\\n    (?:async )?function '
 //      backup names the quality the player gets, read from that backup's master as getStreamUrlForResolution picks it
 //      (it offers 360p and 160p only: a player still at 160p got 160p, announced as 360p); the end-of-ad line gives the
 //      time the script blocked ("s de blocage"), not a length the ad itself did not have.
+//  21. 38.5.0, "zero 360p" (scamorza/TwitchAdBlock 2.3.0, MIT licence, for the backup viewer of its own; each shown by a
+//      test that failed on 38.4.0, zero-360p.cjs): the backup tokens are asked as a viewer of their own, with the
+//      Client-ID, the client version and a device ID of their own only, and each backup master is a playback session
+//      of its own (new play_session_id and p); a type whose token Twitch refuses that way (an answer other than 200, no
+//      token, or a token that may not watch) is asked with the page's identity for 10 min (BackupAsOwnViewer);
+//      'mobile_feed', asked with platform 'android', is the first backup type and a full-quality one; outside a break,
+//      the mobile_feed and site backups are opened ahead (token and master), never read before the break, opened again
+//      after 8 min, dropped at the end of a break, and not opened at all when the page's token says the viewer gets no
+//      ad (WarmBackupTypes, keepBackupsReady); the 360p backup stays behind every full-quality
+//      type, and the fast first try of it is off (FullQualityFirst). Switches: localStorage matteo12sa_mobileFeedBackup,
+//      matteo12sa_backupAsOwnViewer, matteo12sa_warmBackups, matteo12sa_fullQualityFirst.
+//  22. 39.0.0, the live-number table (the idea of scamorza/TwitchAdBlock 2.3.0, MIT licence, written anew here; live-table.cjs):
+//      on a live stream whose segments carry Twitch's number (EXT-X-TWITCH-LIVE-SEQUENCE), the playlist given to the player
+//      is written from a table of those numbers, one per variant: each number comes from the page's own playlist or, in a
+//      break, from a clean backup, and an ad segment nothing replaces gets the blank video; a number keeps its stream and
+//      its date once given, nothing is given past the last number the page's playlist listed, segments of two streams are
+//      cut by EXT-X-DISCONTINUITY, a backup's look-ahead is given in a break only, and a variant's break ends only when no
+//      other variant read in the last 6 s is still in it; the backups are opened ahead (token and master) and never read
+//      before the break (tableWarm, in place of keepBackupsReady), and kept in a break until each has carried an ad for
+//      60 s; a player in HEVC or AV1 moves to AVC before any blank video (tableMoveToAvc), and back at the end of the
+//      break; a break a backup carried whole ends with the page's check ('post-ad'), and after blank video the blank
+//      numbers before the live stream leave the playlist (skipTo). A stream without those numbers keeps the 38.5.0
+//      engine (processPlaylist). Switch: localStorage matteo12sa_liveTable.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        '8b1358f7ee267bb18d1870affb7f76036e508eafac1b959995327f7f920031d6');
+        'c3637e9a578a145ccf589ca4e8f1549ffed1f15c737a49999fb54cf2f780eab3');
     // No direct console call is left in the engine: every line goes through vaftLog and carries the MATTEO12SA tag.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     // Test overhaul (Dec 2026): no other line of this test reads the code's text. The fingerprint above already changes

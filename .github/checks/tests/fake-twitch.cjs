@@ -14,13 +14,15 @@ const CHANNEL = 'fixture_channel';
 const WEAVER = 'https://fixture.playlist.ttvnw.net/v1/playlist/';
 const EDGE = 'https://fixture.j.cloudfront.hls.ttvnw.net/v1/segment/';
 // The master address of the real web player: /api/v2/ (66 logged sessions out of 66), whose master carries its
-// session fields as #EXT-X-SESSION-DATA lines and its variants without #EXT-X-MEDIA groups.
-const USHER = 'https://usher.ttvnw.net/api/v2/channel/hls/' + CHANNEL + '.m3u8?allow_source=true&token=main&sig=fixture';
+// session fields as #EXT-X-SESSION-DATA lines and its variants without #EXT-X-MEDIA groups. play_session_id and p: the
+// player's playback session, which it writes in every master address (38.5.0: a backup has its own).
+const USHER = 'https://usher.ttvnw.net/api/v2/channel/hls/' + CHANNEL + '.m3u8?allow_source=true&play_session_id=fixturepagesession&p=4242&token=main&sig=fixture';
 // The older address, which the player no longer asks but Twitch still serves (#EXT-X-TWITCH-INFO, #EXT-X-MEDIA groups).
 const USHER_V1 = USHER.replace('/api/v2/channel/', '/api/channel/');
 
 function fakeTwitch() {
-    // mainAds / backupAds: the live (page) playlist / every backup playlist carries a stitched ad.
+    // mainAds / backupAds: the live (page) playlist / every backup playlist carries a stitched ad. backupAdsTypes (38.5.0):
+    //   a list of backup player types ('site'...): only these carry the backups' ad; null: every one.
     // maf: Twitch's "stream shrinks" marker. unmarked: ad segments under an ad marker the script does not know.
     // backupBehind: the backups number the same moments this much lower (38.1.0); their EXT-X-TWITCH-LIVE-SEQUENCE stays
     //   the page's (Purple B-054). backupSkewMs: added to the backups' dates (up to 1.6 s after stitched breaks, B-057).
@@ -30,7 +32,9 @@ function fakeTwitch() {
     // fail: what goes wrong. gql[playerType or '*'] = HTTP status, or 'slow' (answered after 7 s, past the 5 s limit);
     //   backupUsher / backupMedia = status for the backups' master / media playlists;
     //   hangUsher / hangMedia = a backup player type ('site'...) whose master / media playlist answers only after 60 s;
-    //   hangMainOnce = the next live media playlist answers only after 60 s (once).
+    //   hangMainOnce = the next live media playlist answers only after 60 s (once);
+    //   anonymous (38.5.0) = what an access-token request without the viewer's Authorization gets: an HTTP status, or
+    //   'forbidden' (a token that may not watch, as for a stream for subscribers only, whose master usher refuses).
     // backupDelayMs: the backups' media playlists answer this late (a slow CDN, for races between polls).
     // nextMainBody: the next live media playlist is answered with this body instead (a broken answer, once).
     // heldAds: the end of an ad as Twitch serves it (ryanbr's capture of 2 Dec 2026): its marker has left the live playlist
@@ -45,15 +49,17 @@ function fakeTwitch() {
     //   again. backups: every backup carries the same break at the same moment (some logged-in accounts since 2 Dec
     //   2026); else they are clean. backupAds: the backups carry these ads instead (their own break, held the same way).
     //   While it runs, only the live playlist moves the clock on (one segment per poll).
-    // gql / gqlAuth: player type and Authorization header of each access-token request, in order.
-    // usher: each master request, in order ({ v2, backup, serverTime }). serverTime: the SERVER-TIME of the last master
-    //   served, which moves on one second per master, as Twitch's clock does between two requests.
+    // gql / gqlAuth / gqlHeaders / gqlPlatforms: player type, Authorization header, every header and platform ('web',
+    //   'android') of each access-token request, in order.
+    // usher: each master request, in order ({ v2, backup, serverTime, session, p }). serverTime: the SERVER-TIME of the last
+    //   master served, which moves on one second per master, as Twitch's clock does between two requests. session / p: the
+    //   play_session_id and p of its address.
     // masterForm: 'v2' / 'v1' forces the master's whole form (session fields and variants) whatever the address; null:
     //   the form of the address.
     const state = {
-        mainAds: false, backupAds: false, maf: false, unmarked: false, backupBehind: 0, backupSkewMs: 0, mainAdsFrom: 0,
-        adsFirst: false, fmp4: false, enhanced: false, fail: { gql: {}, backupUsher: 0, backupMedia: 0, hangUsher: '', hangMedia: '', hangMainOnce: false }, backupDelayMs: 0, nextMainBody: null,
-        heldAds: false, heldBreak: null, seq: 1000, gql: [], gqlAuth: [], usher: [], serverTime: '1795990000.000', masterForm: null, served: {}, unknown: []
+        mainAds: false, backupAds: false, backupAdsTypes: null, maf: false, unmarked: false, backupBehind: 0, backupSkewMs: 0, mainAdsFrom: 0,
+        adsFirst: false, fmp4: false, enhanced: false, fail: { gql: {}, backupUsher: 0, backupMedia: 0, hangUsher: '', hangMedia: '', hangMainOnce: false, anonymous: 0 }, backupDelayMs: 0, nextMainBody: null,
+        heldAds: false, heldBreak: null, mainLookAhead: true, seq: 1000, gql: [], gqlAuth: [], gqlHeaders: [], gqlPlatforms: [], usher: [], serverTime: '1795990000.000', masterForm: null, served: {}, unknown: []
     };
     // Moment n of the stream starts at date(n): 2 s segments.
     const date = n => new Date(Date.UTC(2026, 10, 29, 12, 0, 0) + n * 2000).toISOString();
@@ -111,7 +117,7 @@ function fakeTwitch() {
     const stitchedAd = (n, at, { seconds = 30, podLength = 1, position = 0, roll = 'MIDROLL' } = {}) => dateRange('stitched-ad-' + n, 'twitch-stitched-ad', at,
         'DURATION=' + seconds + '.000,X-TV-TWITCH-AD-POD-LENGTH="' + podLength + '",X-TV-TWITCH-AD-POD-POSITION="' + position + '",' +
         'X-TV-TWITCH-AD-POD-FILLED-DURATION="' + seconds + '",X-TV-TWITCH-AD-ROLL-TYPE="' + roll + '",X-TV-TWITCH-AD-AD-SESSION-ID="fixture"');
-    const media = ({ ads = false, held = false, behind = 0, skewMs = 0, adsFrom = 0, adsFirst = false } = {}) => {
+    const media = ({ ads = false, held = false, behind = 0, skewMs = 0, adsFrom = 0, adsFirst = false, lookAhead = true } = {}) => {
         const count = 4;
         assert.ok(adsFrom < count, 'mainAdsFrom must point at a segment of the playlist (below ' + count + ')');
         const indexes = [...Array(count).keys()];
@@ -152,8 +158,8 @@ function fakeTwitch() {
             lines.push(EDGE + (ad ? 'ad-' : 'live-') + (state.seq + k) + ext);
         }
         // Low latency: the next two segments, announced ahead. The player fetches them before they are listed, so during
-        // a break they are ad segments too.
-        for (let k = count; k < count + 2; k++) {
+        // a break they are ad segments too. lookAhead false: a channel without low latency (39.0.0, live-table.cjs).
+        for (let k = count; lookAhead && k < count + 2; k++) {
             lines.push('#EXT-X-TWITCH-PREFETCH:' + EDGE + (adSegment(count - 1) ? 'ad-' : 'live-') + (state.seq + k) + ext);
         }
         return lines.join('\n') + '\n';
@@ -219,8 +225,9 @@ function fakeTwitch() {
             // A backup's token is 'backup-' + its player type; its master's variants carry it, as each token has its own.
             const token = url.searchParams.get('token') || '';
             const backup = token.startsWith('backup-');
-            const asked = { v2, backup };
+            const asked = { v2, backup, session: url.searchParams.get('play_session_id'), p: url.searchParams.get('p') };
             state.usher.push(asked);
+            if (token.includes('"forbidden":true')) return reply('', 'text/plain', 403);
             if (backup && state.fail.backupUsher) return reply('', 'text/plain', state.fail.backupUsher);
             if (backup && state.fail.hangUsher && token === 'backup-' + state.fail.hangUsher) await wait(60000);
             const body = master(backup ? token : 'main', v2);
@@ -239,18 +246,29 @@ function fakeTwitch() {
             }
             if (!backup && state.nextMainBody !== null) { const body = state.nextMainBody; state.nextMainBody = null; return reply(body); }
             if (!(state.heldBreak && backup)) state.seq += 1;
+            const backupType = backup ? url.pathname.match(/\/backup-([a-z_]+)-/)?.[1] : '';
+            const backupAds = state.backupAds && (!state.backupAdsTypes || state.backupAdsTypes.includes(backupType));
             const body = state.heldBreak && (!backup || state.heldBreak.backups) ? heldMedia({ behind: backup ? state.backupBehind : 0, backup })
-                : backup ? media({ ads: state.backupAds, behind: state.backupBehind, skewMs: state.backupSkewMs })
-                : media({ ads: state.mainAds, held: state.heldAds, adsFrom: state.mainAdsFrom, adsFirst: state.adsFirst });
+                : backup ? media({ ads: backupAds, behind: state.backupBehind, skewMs: state.backupSkewMs })
+                : media({ ads: state.mainAds, held: state.heldAds, adsFrom: state.mainAdsFrom, adsFirst: state.adsFirst, lookAhead: state.mainLookAhead });
             state.served[url.href] = body;
             if (backup && state.backupDelayMs) await wait(state.backupDelayMs);
             return reply(body);
         }
         if (url.hostname === 'gql.twitch.tv') {
-            let playerType = '';
-            try { playerType = JSON.parse(request.postData() || '{}')?.variables?.playerType || ''; } catch {}
+            let playerType = '', platform = '';
+            try { ({ playerType = '', platform = '' } = JSON.parse(request.postData() || '{}')?.variables || {}); } catch {}
+            const headers = request.headers();
             state.gql.push(playerType);
-            state.gqlAuth.push(request.headers()['authorization'] || '');
+            state.gqlPlatforms.push(platform);
+            state.gqlAuth.push(headers['authorization'] || '');
+            state.gqlHeaders.push(headers);
+            if (state.fail.anonymous && !headers['authorization']) {
+                if (state.fail.anonymous === 'forbidden') {
+                    return reply(JSON.stringify({ data: { streamPlaybackAccessToken: { value: '{"authorization":{"forbidden":true,"reason":"fixture"}}', signature: 'fixture' } } }), 'application/json');
+                }
+                return reply('{"error":"fixture"}', 'application/json', state.fail.anonymous);
+            }
             const failure = state.fail.gql[playerType] ?? state.fail.gql['*'];
             if (failure === 'slow') await wait(7000);
             else if (failure === 204) return reply('', 'application/json', 204);
@@ -345,7 +363,9 @@ async function openFakeTwitch(browser, script, { storage = {}, before = [], page
     const twitch = fakeTwitch();
     twitch.handle.page = html;
     await context.route('**/*', twitch.handle);
-    await context.addInitScript(values => { for (const [k, v] of Object.entries(values)) localStorage.setItem(k, v); }, storage);
+    // 39.0.0: the live table is switched off unless a test asks for it (matteo12sa_liveTable: 'true', live-table.cjs):
+    // these tests check the 38.5.0 engine, which the table falls back to on a stream without live numbers.
+    await context.addInitScript(values => { for (const [k, v] of Object.entries(values)) localStorage.setItem(k, v); }, { matteo12sa_liveTable: 'false', ...storage });
     for (const content of before) await context.addInitScript({ content });
     await context.addInitScript({ content: script });
     const page = await context.newPage();

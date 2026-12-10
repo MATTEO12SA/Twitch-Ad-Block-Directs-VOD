@@ -1,5 +1,71 @@
 # Journal des versions
 
+## 39.0.0 — 9 décembre 2026
+
+Deux changements : un nouveau moteur pour les pubs des directs, la table des numéros, et le « zéro 360p », préparé comme 38.5.0 et publié ici pour la première fois. L'idée de la table vient de [scamorza/TwitchAdBlock](https://github.com/scamorza/TwitchAdBlock) 2.3.0 (licence MIT : l'idée est reprise, pas le code).
+
+### Le moteur à table
+
+- **Le principe :**
+  - Twitch donne un numéro à chaque morceau de 2 secondes du direct, le même sur tous les flux de la chaîne (`#EXT-X-TWITCH-LIVE-SEQUENCE`). Les morceaux de pub n'en ont pas.
+  - Le script tient une table de ces numéros pour chaque qualité. Pour chaque numéro, il prend le morceau de la page, ou pendant une pub celui d'un flux de secours sans pub, ou à défaut une vidéo vide.
+  - Le lecteur reçoit une seule playlist, écrite par le script, qui avance de numéro en numéro : pas de trou, rien de rejoué, et un morceau donné ne change plus.
+- **Ce que ça change :**
+  - plus de rechargement du lecteur à la fin d'une pub, même après le 360p ou une vidéo vide. Un rechargement ouvre une nouvelle séance, à laquelle Twitch peut donner sa propre pub. Seul un lecteur HEVC ou AV1 passé en AVC pendant la pub est encore rechargé, pour retrouver sa qualité ;
+  - la pub finit dès que le direct reprend dans la playlist que le lecteur lit : 3 à 5 secondes plus tôt qu'avec la 38.5.0 ;
+  - quand toutes les sources ont la pub, l'image revient sans passer par le 360p, et le lecteur reste plus près du direct.
+- **Garde-fous :**
+  - le lecteur ne reçoit jamais un numéro que la page n'a pas encore listé. Sinon, un flux de secours en avance faisait attendre le lecteur après la pub, et le 360p restait 25 s après la pub ;
+  - entre les morceaux de deux sources (la page, un flux de secours, la vidéo vide), une coupure `#EXT-X-DISCONTINUITY`, comme le demande la norme HLS : chaque source a ses propres horloges et sa taille d'image ;
+  - les morceaux qu'un flux de secours annonce d'avance ne sont donnés que pendant la pub. Après la pub, ce sont ceux de la page, même tant que Twitch garde le bloc de pub fini : sans eux, le lecteur n'en recevait plus pendant 25 s, et il s'est arrêté 2 s dans un essai ;
+  - une pub ne finit que si aucune autre qualité lue dans les 6 dernières secondes ne l'a encore ;
+  - après une pub à vidéo vide, le lecteur passe tout de suite au premier morceau du direct : l'image revient environ 2 s après la fin de la pub, au lieu de 4 s (trois essais de chaque) ;
+  - après une pub portée par un flux de secours, la page vérifie le lecteur comme depuis la 38.3.0 : s'il est plus loin du direct qu'un nouveau lecteur, il avance dans la vidéo déjà téléchargée ;
+  - un lecteur en HEVC ou AV1 passe en AVC avant de recevoir la moindre vidéo vide, comme avec la 38.5.0 : la vidéo vide est en AVC, et son décodeur ne la lit pas (erreur #3000 ou #4000 de Twitch, relevée par scamorza et ryanbr). Il revient à sa qualité à la fin de la pub ;
+  - quand tous les flux de secours ont une pub, leurs séances sont gardées et relues toutes les 4 s, jusqu'à 60 s de pub chacune, comme depuis la 38.1.0 : leur pub d'ouverture finit, et la table prend alors leurs morceaux. Une séance neuve commence par sa propre pub ;
+  - un flux sans ces numéros garde le moteur de la 38.5.0.
+- **Mesuré sur le vrai Twitch** (9 décembre, pub imitée dans le vrai lecteur, la 38.5.0 et la 39.0.0 en même temps sur la même chaîne, sans compte, un essai par cas) :
+  - pub ordinaire, flux de secours propre : pub finie à 51 s au lieu de 56 s ; ensuite 1,7 s du direct, contre 1,5 s ;
+  - pub sur toute la qualité normale, 360p propre : pub finie à 75 s au lieu de 79 s, qualité normale revenue vers 77 s ; 1,8 s du direct, contre 1,7 s ;
+  - même cas, `mobile_feed` propre : pub finie à 76 s au lieu de 79 s, jamais de 360p ; 1,7 s du direct pour les deux ;
+  - pub sur tous les flux, au format de décembre (pub finie à 70 s) : image revenue à 75 s en qualité normale ; avec la 38.5.0, à 74 s, mais en 360p jusqu'à 80 s. Ensuite 2,8 s du direct, contre 5,0 s ;
+  - aucun arrêt d'image ni rechargement après la pub, dans aucun de ces cas ;
+  - mesuré de nouveau après les deux derniers garde-fous (3 cas) : pub ordinaire finie à 52 s au lieu de 56 s ; pub sur tous les flux finie à 75 s au lieu de 77 s, sans 360p (4,5 s avec la 38.5.0), puis 2,7 s du direct contre 4,8 s ; pub sur toutes les sources finie à 75 s au lieu de 79 s, sans arrêt ni 360p, puis 6,1 s du direct (le prix, ci-dessous).
+- **Le prix**, quand une pub imitée touche toutes les sources (la pub simulée de la batterie) : ni arrêt ni 360p à la fin, mais le lecteur reste environ 6 s derrière le direct, puis s'en rapproche doucement (5 s une minute plus tard). La 38.5.0 rechargeait le lecteur : arrêt d'environ 1 s et 2,5 s de 360p, puis 1,6 s du direct. Deux essais pour réduire ce retard n'ont rien gagné : sans coupure autour de la vidéo vide, et avec la vérification de la page aussi après une vidéo vide (qui ajoutait un rechargement quand toutes les sources ont la pub).
+- **Relecture** : une autre session a comparé la 39.0.0 aux autres bloqueurs (scamorza, ryanbr, Helli24, TTV-AB et une trentaine d'autres, lus comme données). Les deux derniers garde-fous viennent de là. Trois idées attendent une version suivante : le pause/lecture de secours seulement après 4 s d'image figée (ryanbr 68.5.125), deux autres types de flux de secours en qualité source à sonder d'abord (TTV-AB 31.0.1), et un rechargement pour un lecteur resté en pause après le pause/lecture du script (ryanbr 68.5.129).
+- **Pour revenir au moteur de la 38.5.0** (dans la console, puis recharger) : `localStorage.setItem('matteo12sa_liveTable', 'false')`.
+- **Tests de la 39.0.0** : 86 tests Node ; 226 tests navigateur (et 1 « à faire »), dont 16 pour la table ; 130 bugs exprès dans la liste, dont 9 nouveaux pour la table, tous vus. Les tests navigateur prennent environ 3 minutes au lieu de 11 : le plus long fichier est coupé en 4, lancés en même temps, et une pub jouée 4 fois à l'identique ne l'est plus qu'une fois. Aucun test n'est retiré.
+
+### Zéro 360p (préparé comme 38.5.0)
+
+Garder la qualité normale pendant les pubs, au lieu du 360p. Le cas visé : les comptes où Twitch met la pub sur tous les flux de secours en qualité normale, si bien que la pub passait en 360p. L'idée principale vient de [scamorza/TwitchAdBlock](https://github.com/scamorza/TwitchAdBlock) 2.3.0 (licence MIT : l'idée est reprise, pas le code). Elle a été vérifiée ici sur le vrai Twitch, sans compte, puis améliorée.
+
+- **Les flux de secours sont demandés comme un spectateur à part :**
+  - Le problème : depuis décembre, Twitch décide de la pub au moment où une séance de lecture s'ouvre, pour le spectateur qui la demande. Le script demandait les flux de secours avec l'identité de la page (le compte connecté, l'identifiant de l'appareil, le jeton d'intégrité) et dans la même séance de lecture que la page. Pour Twitch, c'était le même spectateur : il recevait la même pub sur tous les flux en qualité normale, et seul le flux en 360p restait propre. scamorza a vu la même chose du 4 au 7 décembre, puis l'a réglé de cette façon.
+  - La correction : chaque flux de secours est demandé comme un spectateur à part, sans compte, avec son propre identifiant d'appareil et sa propre séance de lecture. Vérifié dans le vrai lecteur de Twitch : ces demandes ne portent ni le compte, ni l'identifiant de la page, ni sa séance, ni ses cookies.
+  - Si Twitch refuse un flux demandé ainsi (par exemple un direct réservé aux abonnés), ce type de flux est redemandé avec l'identité de la page, comme avant, pendant 10 minutes. Les autres types restent demandés à part.
+- **Un nouveau flux de secours, celui de l'application Android de Twitch (`mobile_feed`), essayé en premier :**
+  - même qualité que le flux normal : les mêmes qualités sont proposées sur les 26 chaînes lues le 9 décembre ;
+  - preuve sur le vrai Twitch (9 décembre, 28 chaînes, sans compte) : 34 fois, un flux web a reçu une vraie pub au même moment sur la même chaîne, et ce flux était propre les 34 fois. Aucune pub n'y a été vue pendant tout le relevé.
+- **Les flux de secours sont prêts avant la pub :**
+  - hors pub, le script ouvre à l'avance les flux `mobile_feed` et `site` (le jeton et la liste des qualités), mais ne les lit jamais avant la pub. Twitch ajoute une pub aux séances qu'il est en train de servir : un flux lu à l'avance pourrait la recevoir en même temps que la page. C'est la règle de scamorza 2.3.0 : un flux de secours ne se lit que pendant la pub ;
+  - à la pub, le flux est déjà là : trouvé en un dixième de seconde au lieu de 2 à 3 secondes ;
+  - à la fin d'une pub, les flux qu'elle a pu lire sont jetés, et de nouveaux sont ouverts à l'avance. Chaque flux est rouvert toutes les 8 minutes ; un flux mort est remplacé au moment de la pub ;
+  - rien n'est ouvert à l'avance quand Twitch indique que ce spectateur n'a pas de pub sur cette chaîne (Turbo, abonnement).
+- **Le 360p ne reste plus jusqu'à la fin de la pub :**
+  - Avant : une fois que les flux en qualité normale avaient montré une pub, le script passait au 360p et ne les regardait plus jusqu'à la fin de la pub. La pub suivante commençait aussi par le 360p.
+  - Maintenant : à chaque relevé, il regarde d'abord les flux en qualité normale, et quitte le 360p dès que l'un d'eux est propre.
+- **Mesuré sur le vrai Twitch** (9 décembre, pub imitée dans le vrai lecteur, la 38.4.0 et la 38.5.0 en même temps sur la même chaîne) :
+  - `mobile_feed` sans pub : 46 s en 360p avec la 38.4.0, 0 s avec la 38.5.0 (deux essais) ;
+  - `mobile_feed` avec la pub jusqu'à 45 s : 44 à 46 s en 360p avec la 38.4.0, 16 s avec la 38.5.0, le temps que `mobile_feed` redevienne propre ;
+  - pub ordinaire, pub sur toute la qualité normale, pub sur tous les flux : même résultat qu'avec la 38.4.0. Pas d'arrêt d'image ni de retard en plus : 1,5 à 1,9 s derrière le direct après la pub.
+- **Tests** : 13 tests navigateur nouveaux pour ces changements (`zero-360p.cjs`) ; 17 bugs exprès, tous vus.
+- **Pour couper un changement** (dans la console, puis recharger) : `localStorage.setItem('<nom>', 'false')` avec :
+  - `matteo12sa_backupAsOwnViewer` : flux de secours demandés avec l'identité de la page, comme la 38.4.0 ;
+  - `matteo12sa_mobileFeedBackup` : pas de flux `mobile_feed` ;
+  - `matteo12sa_warmBackups` : les flux de secours sont ouverts seulement au début de la pub ;
+  - `matteo12sa_fullQualityFirst` : le 360p passe devant la qualité normale dès qu'elle a montré une pub, comme la 38.4.0.
+
 ## 38.4.0 — 8 décembre 2026
 
 Pour les comptes où Twitch met la pub sur tous les flux, flux de secours compris (depuis le 2 décembre, pour certains comptes connectés). Pendant la pub elle-même, l'image reste figée ou noire chez tous les bloqueurs : personne ne sait l'éviter. Cette version raccourcit nettement ce qui suit la pub. L'essentiel vient de [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) (68.5.76 à 68.5.90) et de [Helli24/TwitchAdSolutions](https://github.com/Helli24/TwitchAdSolutions) (68.18.0), licence MIT, relu et testé ici sur le vrai format de Twitch.

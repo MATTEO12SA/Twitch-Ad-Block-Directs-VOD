@@ -19,6 +19,10 @@ async function noAdReachesThePlayer(fake, text, what) {
     assert.deepEqual(leaked, [], what + ': ad segments the player would play:\n' + text);
     assert.ok(got.filter(s => s.url.includes('/live-')).every(s => s.size === 0), what + ': live segments come from the server');
 }
+// 38.5.0: the backups opened ahead outside a break (mobile_feed and site) carry a break even when its own token requests
+// fail. The tests of the search a break makes on its own (a slow or refused token, a backup that does not answer, no
+// backup search at all) turn them off; zero-360p.cjs tests them.
+const COLD = { storage: { matteo12sa_warmBackups: 'false' } };
 // A poll timed from the test: the player must get its playlist within ms.
 async function timedPoll(fake, ms) {
     const started = Date.now();
@@ -77,13 +81,13 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
         });
 
         await t.test('a token that takes 7 s for the first backup type: given up after 5 s, the next type carries the break', async () => {
-            const fake = await open();
+            const fake = await open(COLD);
             try {
-                fake.twitch.state.fail.gql.site = 'slow';
+                fake.twitch.state.fail.gql.mobile_feed = 'slow';
                 fake.twitch.state.mainAds = true;
                 const during = await timedPoll(fake, 9000);
                 assert.ok(allLive(during.text), 'a clean backup reaches the player:\n' + during.text);
-                assert.ok(fake.twitch.state.gql.includes('popout'), 'the next backup type was asked: ' + fake.twitch.state.gql.join());
+                assert.ok(fake.twitch.state.gql.includes('site'), 'the next backup type was asked: ' + fake.twitch.state.gql.join());
             } finally { await fake.close(); }
         });
 
@@ -91,14 +95,14 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
         // minutes): one that hung held the player's playlist with it.
         for (const [part, what] of [['hangUsher', 'master'], ['hangMedia', 'media']]) {
             await t.test(`a backup ${what} playlist that does not answer for the first backup type: given up after 8 s, the next type carries the break`, async () => {
-                const fake = await open();
+                const fake = await open(COLD);
                 try {
-                    fake.twitch.state.fail[part] = 'site';
+                    fake.twitch.state.fail[part] = 'mobile_feed';
                     fake.twitch.state.mainAds = true;
                     const during = await timedPoll(fake, 12000);
                     assert.ok(allLive(during.text), 'a clean backup reaches the player:\n' + during.text);
                     await noAdReachesThePlayer(fake, during.text, 'backup ' + what + ' playlist that does not answer');
-                    assert.ok(fake.twitch.state.gql.includes('popout'), 'the next backup type was asked: ' + fake.twitch.state.gql.join());
+                    assert.ok(fake.twitch.state.gql.includes('site'), 'the next backup type was asked: ' + fake.twitch.state.gql.join());
                 } finally { await fake.close(); }
             });
         }
@@ -204,7 +208,7 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
         });
 
         await t.test('a playlist that opens with finished ads, Twitch\'s live mark and live segments, no break before: the player gets only the live segments, each keeps its number, no backup is asked (38.3.0: a break and a backup search)', async () => {
-            const fake = await open();
+            const fake = await open(COLD);
             try {
                 const tokensBefore = fake.twitch.state.gql.length;
                 const from = await fake.messageCount();
@@ -224,13 +228,13 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
         // 38.4.0: the autoplay backup offers 360p and 160p only; the console line says the one the player gets.
         for (const [what, variant, height] of [['the player at 1080p', null, 360], ['the player still at 160p, where Twitch starts', '-160p30.', 160]]) {
             await t.test(`every Source backup refused, ${what}: the console says the ${height}p the autoplay backup gives (38.3.0: always "360p")`, async () => {
-                const fake = await open();
+                const fake = await open(COLD);
                 try {
                     if (variant) {
                         await fake.useVariant(variant);
                         assert.ok((await fake.poll()).url.includes(variant));
                     }
-                    Object.assign(fake.twitch.state.fail.gql, { site: 500, popout: 500, mobile_web: 500, embed: 500 });
+                    Object.assign(fake.twitch.state.fail.gql, { mobile_feed: 500, site: 500, popout: 500, mobile_web: 500, embed: 500 });
                     fake.twitch.state.mainAds = true;
                     const during = await timedPoll(fake, 9000);
                     assert.ok(allLive(during.text), 'a clean backup reaches the player:\n' + during.text);

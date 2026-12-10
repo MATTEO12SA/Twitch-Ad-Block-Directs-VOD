@@ -1,56 +1,137 @@
-# Twitch Ad Block Directs & VOD
+# Twitch Ad Block — Directs & VOD
 
-**Par MATTEO12SA · Pour Violentmonkey · Version 39.0.0**
+Un script qui bloque les pubs de Twitch, en direct comme en rediffusion, en gardant la qualité de l'image.
 
-Un userscript pour bloquer les publicités des directs Twitch avec VAFT et filtrer certains formats publicitaires vidéo avant et pendant les rediffusions.
+**Version 39.0.0** · pour [Violentmonkey](https://violentmonkey.github.io/get-it/) · [licence MIT](LICENSE)
 
-**[Installer ou mettre à jour le script](https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js)** · [Signaler un problème](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues) · [Historique des versions](.github/CHANGELOG.md)
+**[➜ Installer le script](https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js)** · [Nouveautés](.github/CHANGELOG.md) · [Signaler un problème](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues)
 
 ## Installation
 
-1. Installer [Violentmonkey](https://violentmonkey.github.io/get-it/).
-2. Garder une seule version de VAFT active. Désactiver les anciens scripts TwitchAdSolutions et l'ancien complément **VOD VAST - test** s'il est encore installé.
-3. Cliquer sur **Installer ou mettre à jour le script**, puis confirmer dans Violentmonkey.
-4. Vérifier la version **39.0.0**, puis recharger Twitch.
+1. Installer l'extension [Violentmonkey](https://violentmonkey.github.io/get-it/) dans le navigateur.
+2. Cliquer sur **[Installer le script](https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js)**, puis confirmer dans Violentmonkey.
+3. Recharger Twitch.
 
-Si le lien affiche uniquement du code, copier son contenu dans l'éditeur de l'entrée existante **TwitchAD VAFT MATTEO12SA**, remplacer l'ancien code, enregistrer puis recharger Twitch. Le nom et le namespace restent identiques pour conserver cette entrée lors des mises à jour.
+C'est tout : les mises à jour arrivent seules.
 
-**TwitchNoSub est un script distinct.** Le garder actif si la lecture de vos rediffusions en dépend ; il n'est pas inclus ici.
+> [!IMPORTANT]
+> **Un seul bloqueur fait pour Twitch à la fois.** Désactive les autres scripts vaft ou TwitchAdSolutions, l'ancien complément « VOD VAST - test », et les extensions comme TTV-AB ou Purple AdBlock : ils se gênent entre eux. uBlock Origin, BetterTTV et TwitchNoSub peuvent rester actifs.
 
-## Ce qui est pris en charge
+<details>
+<summary>Le lien affiche seulement du code ?</summary>
 
-- **Directs :** moteur vaft 68.5.7 du fork [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions), repris avec des corrections documentées dans le [journal des versions](.github/CHANGELOG.md) et le bandeau « Pub bloquée ». Il cherche d'abord un flux de secours en qualité source et garde le 360p en dernier recours.
-- **Flux de secours :** depuis la 38.1.0, le flux de secours est renuméroté sur le direct, pour éviter l'image figée au début d'une pub (depuis la 38.1.1, d'après le numéro que Twitch donne à chaque morceau du direct, plus juste que l'heure). Quand Twitch met des pubs sur tous les flux de secours, le script garde le même flux sans recharger le lecteur pendant la pub. Une pub dans un flux que le script ne suivait pas recharge le lecteur, deux fois au plus en 10 minutes. Chaque changement se désactive seul : voir le [journal des versions](.github/CHANGELOG.md).
-- **Depuis la 38.2.0 :** les derniers morceaux d'une pub, restés dans la playlist après la fin de son annonce, sont remplacés eux aussi ; le message de pub de Twitch n'apparaît plus sur la vidéo vide ; un serveur qui ne répond pas est abandonné au bout de 8 secondes ; une erreur du moteur vidéo de Twitch ne recharge plus une vidéo qui continue de lire ; une pause faite avec les touches multimédias, onglet caché, n'est plus annulée ; rien n'est rechargé hors connexion. Le détail, et comment désactiver chaque changement : [journal des versions](.github/CHANGELOG.md).
-- **Fin de pub sans rechargement :** depuis la 38.3.0, quand un seul flux de secours propre a porté toute la pub, le lecteur continue sur le direct au lieu d'être rechargé : plus d'arrêt d'environ 1 seconde ni de passage en 360p à la fin de la pub. Il se rapproche aussi du direct en avançant dans la vidéo déjà téléchargée (cela fige parfois l'image 0,2 à 0,3 seconde : environ 1 fin de pub sur 20). Le rechargement reste fait quand il le faut (plus de 7 secondes de retard, lecteur qui charge, pas de secours propre…). Pour recharger à chaque fin de pub comme avant : `localStorage.setItem('matteo12sa_nativeAdEnd', 'false')` dans la console, puis recharger.
-- **Pub sur tous les flux (depuis la 38.4.0) :** depuis décembre, Twitch met la pub sur tous les flux de certains comptes et garde le bloc de pub environ 32 secondes après sa fin. Le script lit le moment où Twitch remet le direct : l'image revient environ 5 secondes après la pub, en qualité normale depuis la 39.0.0, sans rechargement (un rechargement peut relancer une pub), et rien n'est rejoué en boucle pendant la pub. Quand seul le flux de secours en 360p n'a pas la pub (le cas le plus fréquent), la qualité normale revient 7 à 9 secondes après la pub, au lieu d'environ 40, sans rechargement. Pendant la pub elle-même, l'image reste figée : aucun bloqueur ne sait l'éviter. Après ces pubs, le lecteur restait à environ 5 secondes du direct, au lieu d'environ 2 ; depuis la 39.0.0, environ 3. Le détail, et comment désactiver chaque changement : [journal des versions](.github/CHANGELOG.md).
-- **Qualité normale pendant la pub (depuis la 39.0.0) :** les flux de secours sont demandés comme un spectateur à part, sans le compte ni la séance de la page. Pour Twitch, c'était le même spectateur, et il lui donnait la même pub sur tous les flux en qualité normale. Le flux de l'application Android de Twitch (`mobile_feed`), en qualité normale, est essayé en premier : sur le vrai Twitch, il était propre les 34 fois où un flux web avait une vraie pub au même moment. Les flux de secours sont ouverts avant la pub, mais lus seulement pendant la pub, et remplacés après chaque pub. Si seul le 360p est propre, le script en sort dès qu'un flux en qualité normale le redevient. Le détail, et comment désactiver chaque changement : [journal des versions](.github/CHANGELOG.md).
-- **Moteur à table (depuis la 39.0.0) :** Twitch donne un numéro à chaque morceau de 2 secondes du direct, le même sur tous les flux. Le script en tient une table : pour chaque numéro, le morceau de la page, ou pendant une pub celui d'un flux de secours sans pub, ou à défaut une vidéo vide. Le lecteur reçoit une seule playlist qui avance de numéro en numéro, sans trou ni morceau rejoué. Plus de rechargement à la fin d'une pub (sauf pour un lecteur HEVC ou AV1 passé en AVC pendant la pub) ; la pub finit 3 à 5 secondes plus tôt ; quand toutes les sources ont la pub, l'image revient sans passer par le 360p. L'idée vient de scamorza/TwitchAdBlock. Pour revenir au moteur d'avant : `localStorage.setItem('matteo12sa_liveTable', 'false')` dans la console, puis recharger.
-- **Onglet en arrière-plan :** Twitch baisse la qualité d'un direct dont l'onglet est caché (360p après environ une minute). Depuis la 38.0.6, le script l'en empêche : la qualité reste celle choisie. Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_backgroundQuality', 'false')` dans la console, puis recharger.
-- **Qualité « Auto » :** depuis la 38.1.1, elle reste « Auto » après une pub. Quand le lecteur est quand même rechargé, il repart comme à chaque chargement de page en « Auto » : 2 à 3 secondes en basse qualité, puis il remonte. Avant, le rechargement de fin de pub la fixait sur la qualité du moment (par exemple 720p60).
-- **Rediffusions et highlights :** filtrage ciblé des demandes VAST 3 de pré-roll et de mid-roll, sans bandeau supplémentaire. Depuis la 37.0.8, il s'applique aussi aux highlights et aux rediffusions lancées sur la page d'une chaîne.
-- **Pub qui rétrécit le stream :** depuis la 38.0.7, l'annonce que Twitch glisse dans la playlist pour réduire le stream dans un coin à côté d'une pub est retirée avant d'arriver au lecteur. Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_blockShrinkAds', 'false')` dans la console, puis recharger.
-- **Pubs fixes et pub à la pause :** depuis la 38.0.8, le gestionnaire de pubs de la page Twitch est réglé pour refuser les pubs fixes (dont celle qui s'affiche quand on met en pause un direct ou une VOD), avec l'interrupteur que Twitch utilise pour ses abonnés Turbo. Si ce refus ne prend plus, la demande de pub à la pause reçoit quand même une réponse « pas de pub ». Pour garder le comportement de Twitch : `localStorage.setItem('matteo12sa_blockDisplayAds', 'false')` dans la console, puis recharger.
-- **Son coupé :** depuis la 38.0.7, si tu coupes le son avec le lecteur (bouton, curseur ou touche « m »), il reste coupé après les pubs.
-- **Limites :** les autres formats publicitaires ne sont pas ciblés. Certaines publicités peuvent encore passer.
+Dans Violentmonkey, ouvrir le script **TwitchAD VAFT MATTEO12SA**, remplacer tout son code par celui du lien, enregistrer, puis recharger Twitch.
 
-Depuis la 38.0.2, le moteur des directs est nouveau ; le filtre VOD de la 37.0.8 est inchangé. Le script a été essayé sur Twitch : directs avec coupures simulées, VOD, highlights, et cohabitation avec TwitchNoSub. **Restent à confirmer à l'usage : les chaînes en 1440p, les longues sessions, et pour les VOD le blocage d'une vraie coupure mid-roll.** [Détails de validation](.github/checks/README.md).
+</details>
 
-## Console (F12)
+## Ce que le script bloque
 
-Les lignes du script commencent par une balise violette **MATTEO12SA**, pour les repérer parmi celles de Twitch.
+| Pub | Où | Ce que tu vois à la place |
+|---|---|---|
+| Pubs vidéo (au début et au milieu) | Directs | Le direct continue, en qualité normale la plupart du temps, avec un petit bandeau « Pub bloquée ». |
+| Pub qui rétrécit le stream dans un coin | Directs | Le stream garde sa taille. |
+| Pubs fixes, dont la pub à la pause | Directs et rediffusions | Rien. |
+| Pubs vidéo (au début et au milieu) | Rediffusions et highlights | La vidéo démarre sans pub. |
 
-- **Par défaut**, seules les lignes utiles s'affichent : version chargée, pub détectée, pub bloquée, fin de la pub, rechargement du lecteur, pub VOD bloquée, pub en incrustation empêchée, pubs fixes refusées à la source, pub à la pause bloquée, et les problèmes.
-- **Alarme « pub ratée » :** depuis la 38.0.9, si une pub semble passer sans être bloquée (par exemple après une mise à jour de Twitch), une ligne orange l'écrit : « Une pub semble passer sans être bloquée : copie ces lignes pour la signaler ». Les lignes suivantes donnent l'indice et ce qu'il faut pour corriger le script : les copier dans un [signalement](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues). Elle ne cache ni ne bloque rien.
-- **Démarrage tardif :** si le script démarre après le lecteur de Twitch, il recharge le lecteur, puis la page si nécessaire (une fois au plus toutes les 10 minutes par onglet), et l'annonce en orange.
-- **Journal détaillé :** taper `matteo12saDebug()` dans la console. `matteo12saDebug(false)` revient au mode court. Le choix est conservé.
+En plus :
 
-## Mises à jour et aide
+- **Onglet en arrière-plan :** Twitch baisse un direct caché en 360p au bout d'une minute environ. Le script garde la qualité choisie.
+- **Qualité « Auto » :** elle reste en « Auto » après une pub.
+- **Son coupé :** coupé avec le lecteur, il le reste après les pubs.
 
-Les mises à jour automatiques proviennent de la branche `main` de ce dépôt et sont recherchées périodiquement par Violentmonkey. Le lien d'installation permet aussi une mise à jour manuelle. Recharger Twitch après la mise à jour.
+## Nouveau dans la 39.0.0
 
-Pour [signaler un problème](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues), préciser la version, le navigateur, les scripts actifs et les étapes du problème. Pour une publicité, indiquer s'il s'agit d'un direct ou d'une VOD, et à quel moment elle apparaît, et copier les lignes **MATTEO12SA** de la console (surtout l'alarme « pub ratée » si elle s'affiche). Ne pas publier de cookies ni de jetons de connexion.
+- **Qualité normale pendant la plupart des pubs**, grâce au flux de l'application Android de Twitch, demandé comme un autre spectateur.
+- **Plus de rechargement à la fin d'une pub** (sauf sur les chaînes en HEVC ou AV1), et la pub finit 3 à 5 secondes plus tôt.
+- **Quand toutes les sources ont la pub**, l'image revient sans passer par le 360p, et le lecteur reste plus près du direct.
+
+Tout le détail, version par version : [journal des versions](.github/CHANGELOG.md).
+
+## Comment ça marche
+
+- **Les pubs des directs** sont glissées par Twitch dans la vidéo elle-même. Le script garde ouverts d'autres flux de la même chaîne, demandés comme un autre spectateur (en premier celui de l'application Android de Twitch). Le plus souvent, ils n'ont pas la pub au même moment.
+- **Chaque morceau de 2 secondes du direct porte un numéro**, le même sur tous les flux. Pour chaque numéro, le script donne au lecteur le morceau sans pub. Le lecteur voit une seule vidéo continue, sans trou ni morceau rejoué.
+- **Les pubs fixes** sont refusées avec le réglage que Twitch utilise pour ses abonnés Turbo.
+- **Dans les rediffusions**, les demandes de pub sont filtrées avant d'arriver au lecteur.
+
+## Limites
+
+- **Quand Twitch met la pub sur tous les flux** (certains comptes depuis décembre 2026), l'image reste figée pendant la pub, puis revient environ 5 secondes après sa fin, en qualité normale. Aucun bloqueur ne sait éviter ce cas.
+- **Sur les chaînes en HEVC ou AV1** (souvent en 1440p), le lecteur passe dans un format plus simple pendant la pub, puis revient à sa qualité à la fin. Chaque passage recharge le lecteur.
+- **Twitch change souvent son site.** Une pub peut alors passer : le script l'écrit dans la console (voir plus bas), et une mise à jour suit.
+- **Restent à confirmer à l'usage :** les chaînes en 1440p, les longues sessions, et le blocage d'une vraie pub au milieu d'une rediffusion.
+
+## Réglages
+
+Tout marche sans rien régler. Pour changer un réglage : sur twitch.tv, ouvrir la console (**F12**, onglet **Console**), coller la ligne, appuyer sur Entrée, puis recharger la page.
+
+| Ce que tu veux | Ligne à coller |
+|---|---|
+| Revenir au moteur d'avant la 39.0.0 | `localStorage.setItem('matteo12sa_liveTable', 'false')` |
+| Recharger le lecteur à chaque fin de pub, comme avant la 38.3.0 | `localStorage.setItem('matteo12sa_nativeAdEnd', 'false')` |
+| Laisser Twitch baisser la qualité d'un onglet caché | `localStorage.setItem('matteo12sa_backgroundQuality', 'false')` |
+| Laisser passer la pub qui rétrécit le stream | `localStorage.setItem('matteo12sa_blockShrinkAds', 'false')` |
+| Laisser passer les pubs fixes | `localStorage.setItem('matteo12sa_blockDisplayAds', 'false')` |
+
+Pour revenir au réglage normal, même chose avec `localStorage.removeItem('…')` et le nom du réglage, par exemple `localStorage.removeItem('matteo12sa_liveTable')`. Les autres réglages, un par correction, sont dans le [journal des versions](.github/CHANGELOG.md).
+
+Si la console refuse de coller, elle indique la phrase à écrire d'abord pour l'autoriser.
+
+## La console (F12)
+
+Les lignes du script commencent par **MATTEO12SA**, en violet. Par défaut, seules les lignes utiles s'affichent :
+
+| Ligne | Ce que ça veut dire |
+|---|---|
+| `Twitch Ad Block 39.0.0 chargé` | Le script est actif. |
+| `Pub détectée sur … (mid-roll)` | Twitch envoie une pub. |
+| `Pub bloquée, flux de secours : mobile_feed` | La pub est remplacée par un flux sans pub. |
+| `Fin de la pub (37 s de blocage)` | Le direct normal reprend. |
+| `Retour au direct sans rechargement (retard 1.4 s)` | La pub est finie sans coupure, à 1,4 seconde du direct. |
+| `Rechargement du lecteur` | Le lecteur est relancé : chaîne en HEVC ou AV1, plus de 7 secondes de retard sur le direct, ou lecteur bloqué. |
+| `Pub en incrustation empêchée sur …` | La pub qui rétrécit le stream est retirée. |
+| `Pubs fixes refusées à la source (dont la pub à la pause)` | Les pubs fixes sont refusées. |
+| `Pub VOD bloquée (…)` | Une pub de rediffusion est filtrée. |
+
+> [!WARNING]
+> **`Une pub semble passer sans être bloquée : copie ces lignes pour la signaler`** (en orange) : une pub est peut-être passée, souvent après un changement de Twitch. Copie cette ligne et les suivantes dans un [signalement](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues).
+
+**Ces lignes ne viennent pas du script**, et sont sans danger :
+
+- `[Violation] Permissions policy violation: unload is not allowed` : Twitch ou une autre extension.
+- `api.betterttv.net … 404` : BetterTTV cherche les emotes d'une chaîne qui n'en a pas.
+- `ERR_BLOCKED_BY_CLIENT` : le bloqueur de pubs du navigateur (uBlock Origin par exemple) a bloqué une demande.
+
+Le nom du script peut apparaître à côté de ces erreurs : les demandes de la page passent par lui, mais il ne les cause pas.
+
+**Journal détaillé :** `matteo12saDebug()` affiche tout ce que fait le script (en anglais), `matteo12saDebug(false)` revient aux lignes courtes. Le choix est gardé.
+
+## Signaler un problème
+
+Ouvrir un [signalement](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues) avec :
+
+- la version du script et le navigateur ;
+- les autres extensions et scripts actifs ;
+- direct ou rediffusion, la chaîne, et le moment où ça arrive ;
+- les lignes **MATTEO12SA** de la console, de préférence avec le journal détaillé.
+
+> [!CAUTION]
+> Ne jamais publier de cookies ni de jetons de connexion (« token »).
+
+## Pour aller plus loin
+
+- [Journal des versions](.github/CHANGELOG.md) : chaque changement, ce qu'il a donné sur Twitch, et comment le désactiver.
+- [Tests et validation](.github/checks/README.md) : comment le script est vérifié avant chaque version.
 
 ## Crédits
 
-Projet indépendant fondé sur [TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) et, depuis la 38.0.0, sur le moteur des directs de son fork [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) (licence MIT), avec un ajout pour les VOD. Certaines corrections reprennent l'approche des forks [Helli24/TwitchAdSolutions](https://github.com/Helli24/TwitchAdSolutions) et [xBandaku/TwitchAdSolutions](https://github.com/xBandaku/TwitchAdSolutions) (licence MIT), le refus des pubs fixes celle de [scamorza/TwitchAdBlock](https://github.com/scamorza/TwitchAdBlock) et [0rpi/twitch-adblock-userscript](https://github.com/0rpi/twitch-adblock-userscript) (licence MIT), et les flux de secours demandés comme un spectateur à part ainsi que la table des numéros du direct (39.0.0) celle de scamorza/TwitchAdBlock ; elles sont signalées dans le journal des versions. [Crédits d'origine](https://github.com/cleanlock/VideoAdBlockForTwitch#credits) · [Licence MIT](LICENSE).
+Projet indépendant, fondé sur le script vaft de [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions), avec :
+
+- depuis la 38.0.0, le moteur des directs de son fork [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) (vaft 68.5.7, licence MIT) ;
+- des corrections qui reprennent l'approche de [Helli24/TwitchAdSolutions](https://github.com/Helli24/TwitchAdSolutions) et [xBandaku/TwitchAdSolutions](https://github.com/xBandaku/TwitchAdSolutions) (licence MIT) ;
+- le refus des pubs fixes, d'après [scamorza/TwitchAdBlock](https://github.com/scamorza/TwitchAdBlock) et [0rpi/twitch-adblock-userscript](https://github.com/0rpi/twitch-adblock-userscript) (licence MIT) ;
+- les flux de secours demandés comme un autre spectateur, et l'idée de la table des numéros du direct (39.0.0), d'après scamorza/TwitchAdBlock.
+
+Chaque reprise est signalée dans le [journal des versions](.github/CHANGELOG.md). [Crédits d'origine](https://github.com/cleanlock/VideoAdBlockForTwitch#credits) · [Licence MIT](LICENSE)
+
+Projet sans lien avec Twitch, fourni tel quel, sans garantie.

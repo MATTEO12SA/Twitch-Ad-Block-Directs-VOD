@@ -166,6 +166,12 @@ async function backupAuthsAfter(fake, url, authorization, { asHeaders = false } 
     fake.twitch.state.fail.anonymous = 403;
     const from = fake.twitch.state.gqlAuth.length;
     await adBreak(fake);
+    // The banner can appear while the anonymous requests are still in flight. Wait for the
+    // authenticated retry itself, without filtering on the value that the test must verify.
+    const state = fake.twitch.state;
+    await until(fake, 'authenticated backup request after anonymous rejection',
+        () => state.gqlAuth.some((auth, i) => i >= from && state.gql[i] && auth &&
+            state.gql.slice(from, i).some((type, j) => type === state.gql[i] && !state.gqlAuth[from + j])), 5000);
     const asked = fake.twitch.state.gql.slice(from);
     const sent = fake.twitch.state.gqlAuth.slice(from).filter((auth, i) => asked[i] && auth);
     assert.ok(sent.length > 0, 'backup tokens were asked with an identity');

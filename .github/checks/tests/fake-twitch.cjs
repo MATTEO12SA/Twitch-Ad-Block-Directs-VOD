@@ -273,6 +273,7 @@ function fakeTwitch() {
             state.gqlAuth.push(headers['authorization'] || '');
             state.gqlHeaders.push(headers);
             if (state.fail.anonymous && !headers['authorization']) {
+                if (state.anonymousDelayMs) await wait(state.anonymousDelayMs);
                 if (state.fail.anonymous === 'forbidden') {
                     return reply(JSON.stringify({ data: { streamPlaybackAccessToken: { value: '{"authorization":{"forbidden":true,"reason":"fixture"}}', signature: 'fixture' } } }), 'application/json');
                 }

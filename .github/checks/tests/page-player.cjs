@@ -303,6 +303,8 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             await t.test(`A33 guard: Twitch's own identifiers are used for the backup tokens (headers as ${asHeaders ? 'a Headers object' : 'a plain object'})`, async () => {
                 const fake = await openPlayer(browser, { storage: COLD });
                 try {
+                    // A33 regression: the banner appears before the server rejects the first request.
+                    if (!asHeaders) fake.twitch.state.anonymousDelayMs = 450;
                     const sent = await backupAuthsAfter(fake, 'https://gql.twitch.tv/gql', 'OAuth fixture-viewer', { asHeaders });
                     assert.ok(sent.every(a => a === 'OAuth fixture-viewer'), 'backup tokens asked with: ' + sent.join(', '));
                 } finally { await fake.close(); }

@@ -139,10 +139,17 @@ const grab = name => legacySource.match(new RegExp('\\n    (?:async )?function '
 //      break; a break a backup carried whole ends with the page's check ('post-ad'), and after blank video the blank
 //      numbers before the live stream leave the playlist (skipTo). A stream without those numbers keeps the 38.5.0
 //      engine (processPlaylist). Switch: localStorage matteo12sa_liveTable.
+//  23. 39.1.0: validate backup playlists, share warm-up requests, bound end-of-break polling, keep codec transitions
+//      inside a break, protect an opening HEVC/AV1 decoder, and release retired streams. Handle missing live numbers,
+//      held tails, per-quality offsets, map changes, marked slots and nativeAdEnd. Prefer resolution before fps.
+//      Reuse the pre-read blob, support Request, URL and signed playlist addresses, isolate GraphQL batch operations.
+//      Scope player repairs and settings to their session, recover gaps and failed nudges, remove speed changes,
+//      explain reloads. Track stalled startup and late polls, guard missing media sequences, wait for fillable gaps.
+//      See stability.test.cjs and the table + page browser tests.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        'c3637e9a578a145ccf589ca4e8f1549ffed1f15c737a49999fb54cf2f780eab3');
+        '6bab78516a04d15b69339c3a53011a0a3935cff5284bcadaf79c3e43ab407742');
     // No direct console call is left in the engine: every line goes through vaftLog and carries the MATTEO12SA tag.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     // Test overhaul (Dec 2026): no other line of this test reads the code's text. The fingerprint above already changes
@@ -192,7 +199,7 @@ test('stream pruning keeps a paused stream and drops one the viewer left', () =>
         const byUrl = Object.create(null);
         for (const name in streams) for (const url in streams[name].Urls || {}) byUrl[url] = streams[name];
         const context = vm.createContext({ StreamInfos: streams, StreamInfosByUrl: byUrl, StreamInfoMaxAgeMs: 30 * 60 * 1000 });
-        vm.runInContext(fnSource + '\npruneStreamInfos();', context);
+        vm.runInContext(grab('retireStream') + fnSource + '\npruneStreamInfos();', context);
         return { names: Object.keys(streams), urls: Object.keys(byUrl) };
     };
     const stream = (seenMinutesAgo, url) => ({ LastSeenAt: minutes(seenMinutesAgo), Urls: { [url]: {} } });

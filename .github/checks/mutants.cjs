@@ -10,7 +10,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const scriptPath = path.join(__dirname, '..', '..', 'vaft.user.js');
-const NODE_FILES = ['tests/release.test.cjs', 'tests/engine.test.cjs', 'tests/vod.test.cjs', 'tests/client-ads.test.cjs', 'tests/alarm.test.cjs'];
+const NODE_FILES = ['tests/release.test.cjs', 'tests/engine.test.cjs', 'tests/stability.test.cjs', 'tests/vod.test.cjs', 'tests/client-ads.test.cjs', 'tests/alarm.test.cjs'];
 // Quickest first: each mutant stops at the first file that sees it. The page side is in four files since 9 Dec 2026
 // (one file of about 11 min before): a mutant the first of them sees no longer waits for the other three.
 const BROWSER_FILES = ['tests/live-engine.cjs', 'tests/live-faults.cjs', 'tests/native-xhr.cjs', 'tests/held-break.cjs', 'tests/zero-360p.cjs',
@@ -44,8 +44,8 @@ const MUTANTS = [
     ['indice-alarme-muet','le moteur ne signale plus les segments de pub inconnus', [['        postMessage({ key: \'MissedAdAlarm\', clue });', '        void clue;']]],
     ['vieux-segments-rejoues', 'des segments de secours trop vieux sont rejoués', [['recoveryAgeMs > RecoverySegmentsMaxAgeMs', 'recoveryAgeMs > Infinity']]],
     ['flux-en-pause-oublie', 'un direct en pause est oublié au bout de 30 min (ses pubs passent à la reprise)', [['((now - streamInfo.LastSeenAt) > StreamInfoMaxAgeMs && anotherStreamActive)', '((now - streamInfo.LastSeenAt) > StreamInfoMaxAgeMs)']]],
-    ['erreur-pendante', 'une erreur de traitement laisse la demande de playlist sans réponse', [['return processAfter(response);// MATTEO12SA: chain it', 'processAfter(response); return new Promise(() => {});// MATTEO12SA: chain it', 1]]],
-    ['type-de-jeton-libre', 'le jeton du lecteur n\'est plus demandé en type popout', [['if (ForceAccessTokenPlayerType && typeof init.body === \'string\'', 'if (false && typeof init.body === \'string\'']]],
+    ['erreur-pendante', 'une erreur de traitement laisse la demande de playlist sans réponse', [['read().then(processAfter).catch(reject);', 'read().then(r => { processAfter(r).catch(() => {}); }).catch(reject);', 1]]],
+    ['type-de-jeton-libre', 'le jeton du lecteur n\'est plus demandé en type popout', [['if (ForceAccessTokenPlayerType && op.variables.playerType !== ForceAccessTokenPlayerType)', 'if (false)']]],
     ['reponse-204-plante', 'une réponse 204/304 relayée au lecteur plante', [['new Response(nullBodyStatus ? null : responseData.body, {', 'new Response(responseData.body, {']]],
     ['deux-moteurs', 'deux vaft tournent ensemble (garde de version d\'avant la 38.1.1)', [['if (typeof window.twitchAdSolutionsVersion !== \'undefined\') {// MATTEO12SA 38.1.1', 'if (typeof window.twitchAdSolutionsVersion !== \'undefined\' && window.twitchAdSolutionsVersion >= 10000) {// MATTEO12SA 38.1.1']]],
     // Not a mutant: tooSoonSinceLastReload only picks a journal line (the end-of-break reload bypasses the cooldown on
@@ -64,7 +64,7 @@ const MUTANTS = [
     ['image-figee-ignoree', 'une image figée après une pub (le son continue) n\'est plus relancée', [['if (playerBufferState.wedgeEvidence >= 6 && !isOfflineNow()) {', 'if (playerBufferState.wedgeEvidence >= 6000 && !isOfflineNow()) {']]],
     ['image-figee-onglet-cache', 'l\'image figée est « réparée » aussi dans un onglet caché', [['const wedgeTabHidden = isPageHidden() && !document.pictureInPictureElement;', 'const wedgeTabHidden = false;']]],
     ['donnees-jamais-vues', 'le lecteur bloqué n\'est plus secouru (hasHadData jamais vrai)', [['                        playerBufferState.hasHadData = true;', '                        playerBufferState.hasHadData = false;']]],
-    ['derive-sur-vod', 'la correction de retard s\'applique aussi aux VOD', [['if (playerVideo && !isKnownNotLive && playerVideo.buffered.length > 0', 'if (playerVideo && playerVideo.buffered.length > 0']]],
+    ['derive-sur-vod', 'la correction de retard s\'applique aussi aux VOD', [['if (playerVideo && !playerVideo.paused && !isKnownNotLive && playerVideo.buffered.length > 0', 'if (playerVideo && playerVideo.buffered.length > 0']]],
     ['bandeau-vide', 'le bandeau « Pub bloquée » n\'a plus de texte', [['adBlockDiv.P.textContent = \'Pub bloquée\';', 'adBlockDiv.P.textContent = \'\';']]],
     // 38.2.0, phase 2: one per behaviour, each anchored on the line that brings it.
     ['fin-de-pub-passe', 'les derniers segments d\'une pub, restés sans marqueur, arrivent au lecteur', [['            for (const segmentUrl of heldAdUrls) AdSegmentCache.set(segmentUrl, heldAt);\n', '']]],
@@ -77,7 +77,7 @@ const MUTANTS = [
     ['heure-selon-adresse', 'l\'heure du serveur n\'est lue que dans le format qu\'annonce l\'adresse', [['const matches = encodingsM3u8.match(/#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE="([^"]+)"/) || encodingsM3u8.match(/SERVER-TIME="([0-9.]+)"/);', 'const matches = V2API ? encodingsM3u8.match(/#EXT-X-SESSION-DATA:DATA-ID="SERVER-TIME",VALUE="([^"]+)"/) : encodingsM3u8.match(/SERVER-TIME="([0-9.]+)"/);']]],
     ['lignes-pub-gardees', 'les lignes de pub restent sur une playlist dont les segments sont vidés', [['if (RemoveBlankedAdMarkers && lines[i].startsWith(\'#EXT-X-DATERANGE:\')', 'if (false && lines[i].startsWith(\'#EXT-X-DATERANGE:\')']]],
     ['timestamp-cite', 'l\'alarme cite la ligne normale « timestamp » comme annonce inconnue', [['.filter((c) => c !== \'timestamp\' && ', '.filter((c) => ']]],
-    ['gql-toute-origine', 'les identifiants d\'une requête GraphQL d\'un autre service servent aux jetons de secours', [['href.includes(\'gql\') && isTwitchGqlUrl(href) && init', 'href.includes(\'gql\') && init']]],
+    ['gql-toute-origine', 'les identifiants d\'une requête GraphQL d\'un autre service servent aux jetons de secours', [['if (href && isTwitchGqlUrl(href))', 'if (href)']]],
     ['erreur-moteur-recharge', 'une erreur du moteur vidéo de Twitch recharge tout de suite une vidéo qui continue de lire', [['const video = watch ? getOwnPlayerVideo() : null;', 'const video = null;']]],
     ['pause-touches-oubliee', 'une pause faite avec les touches multimédias, onglet caché, est annulée au retour', [['if (playerBufferState.userPausedByInput) {// MATTEO12SA 38.2.0', 'if (false) {// MATTEO12SA 38.2.0']]],
     ['touches-pas-saisie', 'les commandes multimédias ne comptent pas comme une action de la personne sur le lecteur', [['                        playerBufferState.lastUserInputAt = Date.now();\n                        return handler.apply(this, arguments);', '                        return handler.apply(this, arguments);']]],
@@ -147,7 +147,7 @@ const MUTANTS = [
     ['360p-rapide', 'la pub suivante commence par le 360p (FastAutoplayFirstTry, comme la 38.4.0)', [['if (FastAutoplayFirstTry && !FullQualityFirst && streamInfo.LastBreakAllSourceAdLaden', 'if (FastAutoplayFirstTry && streamInfo.LastBreakAllSourceAdLaden']]],
     // 39.0.0, the live-number table (live-table.cjs, the one file that switches it on: tried first).
     ['table-sans-rythme', 'la table donne au lecteur des numéros que la page n\'a pas encore listés (le flux de secours mène le rythme)', [['const cap = lane.mainEdge;', 'const cap = null;']], ['tests/live-table.cjs']],
-    ['table-sans-coupure', 'pas de coupure (EXT-X-DISCONTINUITY) entre les segments de deux flux', [['if (cut || (newMap && lastMap !== undefined)) lines.push(', 'if (newMap && lastMap !== undefined) lines.push(']], ['tests/live-table.cjs']],
+    ['table-sans-coupure', 'pas de coupure (EXT-X-DISCONTINUITY) entre les segments de deux flux', [['if (cut || (newMap && lastMap !== undefined)', 'if ((newMap && lastMap !== undefined)']], ['tests/live-table.cjs']],
     ['table-sans-saut', 'après une pub à vidéo vide, les numéros vides restent dans la playlist : le lecteur garde l\'image figée au lieu d\'aller droit au direct', [["if (lane.pick.get(first - 1) === 'blank') lane.skipTo = first;", 'void first;']], ['tests/live-table.cjs']],
     ['table-sans-controle-fin', 'une pub portée entière par les flux de secours finit sans le contrôle de la page (post-ad)', [["After blank video the player keeps its place (see skipTo).\n            postMessage({ key: 'ReloadPlayer', kind: 'post-ad'", "After blank video the player keeps its place (see skipTo).\n            void ({ key: 'ReloadPlayer', kind: 'post-ad'"]], ['tests/live-table.cjs']],
     ['table-autre-qualite-ignoree', 'un coup d\'œil à une autre qualité sans pub termine la pub', [['const otherInBreak = Object.values(streamInfo.TableLanes)', 'const otherInBreak = false && Object.values(streamInfo.TableLanes)']], ['tests/live-table.cjs']],
@@ -155,6 +155,12 @@ const MUTANTS = [
     ['table-annonces-refusees-apres-pub', 'après la pub, tant que Twitch la liste encore, les annonces d\'avance du direct sont refusées (le lecteur n\'en a plus pendant 25 s)', [['(item.hint && tableInBreak(parsed))', '(item.hint && parsed.hasAds)']], ['tests/live-table.cjs']],
     ['table-annonce-secours-hors-pub', 'hors pub, l\'annonce d\'avance d\'un flux de secours est donnée au lecteur', [['if (!hint.main && !lane.breakActive) break;', 'void 0;']], ['tests/live-table.cjs']],
     ['table-hevc-vide-avc', 'chaîne HEVC ou AV1 dont tous les flux de secours ont la pub : la vidéo vide (AVC) est donnée au décodeur HEVC au lieu de passer le lecteur en AVC', [["if (allowBlank && tableMoveToAvc(streamInfo, lane, 'blank video')) allowBlank = false;", '']], ['tests/live-table.cjs']],
+    // 39.1.0: quick regressions of the live table.
+    ['secours-fige-garde', 'une playlist qui ne progresse plus reste active', [['const stale = behind &&', 'const stale = false &&']], ['tests/stability.test.cjs']],
+    ['secours-en-double', 'deux ouvertures pour un seul secours', [['if (opening.has(playerType)) return opening.get(playerType);', '']], ['tests/stability.test.cjs']],
+    ['priorite-fps', 'une variante trop petite est choisie pour sa fréquence', [['delta < best.delta || (delta === best.delta && score < best.score)', 'score < best.score || (score === best.score && delta < best.delta)']], ['tests/stability.test.cjs']],
+    ['retour-sans-numeros-perdu', 'un direct sans numéros est remplacé par du vide', [['if (parsed.unnumberedLive) {', 'if (false) {']], ['tests/live-table.cjs']],
+    ['fin-sans-marqueur', 'les dernières pubs sans annonce terminent la coupure', [['const inBreak = simulated || tableInBreak(parsed) || heldTail;', 'const inBreak = simulated || tableInBreak(parsed);']], ['tests/live-table.cjs']],
     // VOD module.
     ['vod-rien-bloque', 'plus aucune pub VOD n\'est bloquée', [['if (params.get(\'rt\') !== \'vast3\' || !', 'if (true || params.get(\'rt\') !== \'vast3\' || !']]],
     ['vod-midroll-oublie', 'les mid-rolls VOD passent', [['![\'preroll\', \'midroll\'].includes(params.get(\'bp\'))', '![\'preroll\'].includes(params.get(\'bp\'))']]],

@@ -259,12 +259,10 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
 }
 
 // Phase 2 (backlog A4, A15, A33, A34, A35 in the knowledge file). Written before the fixes, each failed on 38.1.2 for the
-// reason it names; 38.2.0 brings A4, A15, A33 and A34. A35 is still to come (never seen on Twitch so far): its test stays
-// marked "todo", so the battery stays green, and the fix will only have to remove the mark. Beside some, a guard test
-// pins what must still hold after the fix.
+// reason it names. 38.2.0 brings A4, A15, A33 and A34. 39.1.0 brings A35.
 
 for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
-    test(`${name}: phase 2 behaviours (38.2.0), and the one still to come`, { timeout: 300000 }, async t => {
+    test(`${name}: player recovery (38.2.0 and 39.1.0)`, { timeout: 300000 }, async t => {
         const browser = await chromium.launch({ executablePath, headless: true });
         t.after(() => browser.close());
 
@@ -361,8 +359,46 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
             } finally { await fake.close(); }
         });
 
-        await t.test('A35: during a break, a backup stuck at a hole in its buffer jumps past the hole, without a reload', { todo: 'phase 2 (A35): nothing recovers it before the end of the break today' }, async () => {
-            const fake = await openPlayer(browser);
+        await t.test('39.1: codec reloads on the page, then an old timer must not unmute the next channel', async () => {
+            const fake = await openPlayer(browser, { storage: { matteo12sa_liveTable: 'true' } });
+            try {
+                await fake.postAsEngine({ key: 'ReloadPlayer', kind: 'codec-avc' });
+                await until(fake, 'move to AVC', p => p.setSrc.length === 1);
+                await fake.pause(600);
+                await fake.postAsEngine({ key: 'ReloadPlayer', kind: 'codec-restore' });
+                const after = await until(fake, 'restore source format', p => p.setSrc.length === 2);
+                assert.deepEqual(after.setSrc, [{ isNewMediaPlayerInstance: false, refreshAccessToken: false },
+                    { isNewMediaPlayerInstance: true, refreshAccessToken: true }]);
+                await fake.page.evaluate(() => {
+                    history.pushState({}, '', '/another_channel');
+                    document.querySelector('video').muted = true;
+                    localStorage.setItem('volume', '0.12');
+                });
+                await fake.pause(5750);
+                assert.equal((await player(fake)).muted, true);
+                assert.equal(await fake.page.evaluate(() => localStorage.getItem('volume')), '0.12');
+                await fake.expectLine(/Rechargement du lecteur .*passage en AVC/);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('39.1: a failed automatic play is recovered once, on the same live player', async () => {
+            const fake = await openPlayer(browser, { storage: { matteo12sa_liveTable: 'true' } });
+            try {
+                await fake.page.evaluate(() => {
+                    const video = document.querySelector('video');
+                    const play = video.play;
+                    video.play = () => { video.play = play; return Promise.reject(new Error('fixture')); };
+                });
+                await fake.postAsEngine({ key: 'PauseResumePlayer' });
+                const recovered = await until(fake, 'recover own failed nudge', p => p.setSrc.length === 1, 9000);
+                assert.equal(recovered.paused, false);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('A35: during a break, a backup stuck at a hole in its buffer jumps past the hole, without a reload', async () => {
+            const fake = await openPlayer(browser, { storage: { matteo12sa_liveTable: 'true' } });
             try {
                 await adBreak(fake);
                 const { t0, seeksBefore } = await fake.page.evaluate(() => ({ t0: window.__player.time, seeksBefore: window.__player.seeks.length }));

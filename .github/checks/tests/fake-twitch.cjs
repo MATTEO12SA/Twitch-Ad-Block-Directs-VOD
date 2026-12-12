@@ -239,6 +239,10 @@ function fakeTwitch() {
             if (untracked) return reply(untrackedMedia(untracked));
             const backup = url.pathname.includes('/backup-');
             if (backup && state.fail.backupMedia) return reply('', 'text/plain', state.fail.backupMedia);
+            if (backup && state.fail.emptyMedia && url.pathname.includes('/backup-' + state.fail.emptyMedia + '-')) {
+                return reply('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n');
+            }
+            if (backup && state.fail.network && url.pathname.includes('/backup-' + state.fail.network + '-')) return route.abort('failed');
             if (backup && state.fail.hangMedia && url.pathname.includes('/backup-' + state.fail.hangMedia + '-')) await wait(60000);
             if (!backup && state.fail.hangMainOnce) {
                 state.fail.hangMainOnce = false;
@@ -384,11 +388,12 @@ async function openFakeTwitch(browser, script, { storage = {}, before = [], page
     page.on('pageerror', e => pageErrors.push(e.message));
     await page.goto('https://www.twitch.tv/' + CHANNEL);
     if (worker) {
-        await page.evaluate(code => {
-            const w = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+        await page.evaluate(({ code, asURL }) => {
+            const address = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+            const w = new Worker(asURL ? new URL(address) : address);
             window.__fixture = { worker: w, messages: [] };
             w.addEventListener('message', e => window.__fixture.messages.push(e.data));
-        }, fakeWorkerCode);
+        }, { code: fakeWorkerCode, asURL: worker === 'URL' });
     }
     await page.waitForFunction(() => window.__fixture && window.__fixture.worker);
     const ask = (message, answers, ms = 15000) => page.evaluate(({ message, answers, ms }) => new Promise(resolve => {

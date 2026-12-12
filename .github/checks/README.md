@@ -1,12 +1,47 @@
 # Validation et contribution
 
+## Version 39.1.0 — 12 décembre 2026
+
+**Source à modifier** — [vaft.user.js](../../vaft.user.js). Les anciennes sources du prototype de la table sont obsolètes. Les régénérer écraserait les corrections apportées au script depuis la 39.0.0.
+
+### Contrôles rapides
+
+Depuis `.github/checks`, avec Node.js 22 ou plus récent et Playwright pour les essais navigateur, lancer les commandes suivantes.
+
+```powershell
+npm run check
+npm test
+npm run test:browser
+```
+
+| Contrôle | Couverture de la 39.1.0 | Résultat local |
+|---|---|---|
+| Syntaxe et métadonnées | Version, liens de mise à jour et empreinte du moteur des directs | Conformes |
+| Node | [stability.test.cjs](tests/stability.test.cjs) ajoute 16 tests sur les fonctions extraites du script, avec horloge et réseau simulés | 102 sur 102 au total |
+| Navigateur | [live-table.cjs](tests/live-table.cjs) et [page-player.cjs](tests/page-player.cjs) couvrent les nouvelles réactions du Worker et du lecteur | 235 sur 235 au total, en 196 s |
+
+- `stability.test.cjs` couvre les secours figés dès l’ouverture ou en cours de lecture, les réponses invalides, une session partagée, le choix de résolution, les requêtes groupées, les changements de `MAP`, les numéros manquants et les réponses tardives.
+- `live-table.cjs` exerce le Worker avec une adresse de type `URL`, un premier secours vide ou en erreur réseau, le repli sans numéros, les derniers morceaux de pub sans marqueur et le démarrage HEVC. Il contrôle aussi les réglages de fin de pub et de pub en incrustation.
+- `page-player.cjs` vérifie les changements de format demandés à la page, une navigation avant le retour du son, une reprise automatique qui échoue et le franchissement d’un trou dans la vidéo chargée (A35).
+- Le faux Twitch désactive la table par défaut pour conserver les essais de l’ancien moteur. Activer explicitement `matteo12sa_liveTable: 'true'` pour tout nouveau scénario qui doit couvrir le comportement courant. Les deux côtés du changement de format sont simulés séparément. Ces essais ne mesurent ni le décodage matériel ni la latence sur Twitch.
+
+### Vérification des tests
+
+Les 135 modifications volontaires de [mutants.cjs](mutants.cjs) ont chacune été appliquées en mémoire et leur syntaxe vérifiée. Sur les sept défauts essayés en conditions de test, les sept ont été détectés. Cinq ont été joués sous Node et deux sur les scénarios navigateur ciblés (`retour-sans-numeros-perdu`, `fin-sans-marqueur`). La campagne complète de 135 défauts n’a pas été exécutée.
+
+```powershell
+node mutants.cjs --node-only secours-fige-garde secours-en-double priorite-fps type-de-jeton-libre gql-toute-origine
+```
+
+Les sections suivantes décrivent les versions antérieures et leurs résultats à leur date.
+
 ## Version 39.0.0 — 9 décembre 2026 (moteur à table, zéro 360p, tri des tests)
 
 La 39.0.0 publie ensemble le moteur à table (nouveau) et le zéro 360p, préparé comme 38.5.0 et jamais publié seul.
 
 ### Moteur à table
 
-Le moteur des directs écrit lui-même la playlist donnée au lecteur, à partir d'une table des numéros que Twitch donne à chaque morceau du direct (`#EXT-X-TWITCH-LIVE-SEQUENCE`), une par qualité. L'idée vient de scamorza/TwitchAdBlock 2.3.0 (licence MIT), le code est écrit ici. Il est mis au point hors dépôt (`outils-test-twitch\experiences\registre\` : `moteur-table.js`, construit dans `vaft.user.js` par `construire.cjs --release`), puis vérifié dans le dépôt.
+Le moteur des directs écrit lui-même la playlist donnée au lecteur, à partir d'une table des numéros que Twitch donne à chaque morceau du direct (`#EXT-X-TWITCH-LIVE-SEQUENCE`), une par qualité. L'idée vient de scamorza/TwitchAdBlock 2.3.0 (licence MIT), le code est écrit ici. Il a été mis au point hors dépôt pour la 39.0.0, puis vérifié dans le dépôt.
 
 | Comportement de la table | Test (`live-table.cjs`, la table en marche) | Bugs exprès |
 |---|---|---|

@@ -117,10 +117,92 @@ function assertNothingSkipped(r) {
 }
 
 for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
-    test(`${name}: live-number table (39.0.0)`, { timeout: 300000 }, async t => {
+    test(`${name}: live-number table (39.1.0)`, { timeout: 300000 }, async t => {
         const browser = await chromium.launch({ executablePath, headless: true });
         t.after(() => browser.close());
         const open = (storage = {}) => openFakeTwitch(browser, script, { storage: { matteo12sa_debug: '1', matteo12sa_liveTable: 'true', ...storage } });
+
+        await t.test('a classic player worker passed as a URL object is intercepted once', async () => {
+            const fake = await openFakeTwitch(browser, script, { worker: 'URL', storage: { matteo12sa_liveTable: 'true' } });
+            try {
+                fake.twitch.state.mainAds = true;
+                const first = await fake.poll();
+                assert.ok(segments(first.text).some(u => u.includes('/live-')), first.text);
+                assert.equal(await fake.inWorker(() => Object.values(StreamInfos)[0].TableActive), true);
+                assert.equal(fake.twitch.state.gql.filter(t => t === 'mobile_feed').length, 1);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+        for (const fail of ['emptyMedia', 'network']) {
+            await t.test('invalid first backup (' + fail + ') yields immediately to site', async () => {
+                const fake = await open({ matteo12sa_warmBackups: 'false' });
+                try {
+                    const state = fake.twitch.state;
+                    state.mainAds = true;
+                    state.fail[fail] = 'mobile_feed';
+                    const first = await fake.poll();
+                    assert.ok(segments(first.text).some(u => u.includes('/live-')), first.text);
+                    assert.deepEqual(state.gql.slice(0, 2), ['mobile_feed', 'site']);
+                    await fake.expectLine(/Pub bloquée, flux de secours : site/);
+                    assert.deepEqual(fake.pageErrors, []);
+                } finally { await fake.close(); }
+            });
+        }
+        await t.test('no live numbers after a break: the genuine live files are never blanked', async () => {
+            const fake = await open();
+            try {
+                fake.twitch.state.mainAds = true;
+                await fake.poll();
+                fake.twitch.state.mainAds = false;
+                await fake.poll();
+                const clean = (await fake.poll()).url;
+                const without = fake.twitch.state.served[clean].replace(/^#EXT-X-TWITCH-LIVE-SEQUENCE:.*\n/m, '');
+                fake.twitch.state.nextMainBody = without;
+                const out = await fake.poll();
+                assert.equal(out.text, without);
+                assert.equal(await fake.inWorker(() => Object.values(StreamInfos)[0].TableDisabled), true);
+                assert.ok((await fake.download(segments(out.text))).every(item => item.type === 'video/mp2t'));
+            } finally { await fake.close(); }
+        });
+        await t.test('no early end on an unmarked ad tail, forced reload once, opt-out keeps display markers', async () => {
+            const fake = await open({ matteo12sa_nativeAdEnd: 'false', matteo12sa_blockShrinkAds: 'false' });
+            try {
+                const state = fake.twitch.state;
+                state.mainAds = true;
+                await fake.poll();
+                state.mainAds = false;
+                state.heldAds = 'all';
+                await fake.poll();
+                assert.equal((await fake.messages()).at(-1).hasAds, true);
+                assert.ok(!(await fake.messages()).some(m => m.key === 'ReloadPlayer' || m.key === 'MissedAdAlarm'));
+                state.heldAds = false;
+                state.maf = true;
+                assert.match((await fake.poll()).text, /twitch-maf-ad/);
+                await fake.poll();
+                assert.deepEqual((await fake.messages()).filter(m => m.key === 'ReloadPlayer').map(m => m.kind), ['forced-ad-end']);
+            } finally { await fake.close(); }
+        });
+        await t.test('HEVC from the opening ad, AVC-only backups: no blank, no late switch back to AVC', async () => {
+            const fake = await open({ matteo12sa_warmBackups: 'false' });
+            try {
+                const state = fake.twitch.state;
+                state.enhanced = true;
+                await fake.useVariant('-1440p60.');
+                // Cache the enhanced page master before the backup masters are requested.
+                await fake.ask({ key: 'fixture-fetch', url: require('./fake-twitch.cjs').USHER }, ['fixture-fetched']);
+                state.enhanced = false;
+                state.mainAds = true;
+                const opening = await fake.poll();
+                assert.equal(opening.key, 'fixture-playlist');
+                assert.doesNotMatch(opening.text, /\/ad-|#EXT-X-MAP|#EXT-X-ENDLIST/);
+                state.mainAds = false;
+                await fake.poll();
+                await fake.pause(1100);
+                await fake.poll();
+                assert.deepEqual((await fake.messages()).filter(m => m.key === 'ReloadPlayer').map(m => m.kind), ['codec-avc', 'codec-restore']);
+                assert.equal(await fake.inWorker(() => Object.values(StreamInfos)[0].IsUsingModifiedM3U8), false);
+            } finally { await fake.close(); }
+        });
 
         await t.test('before any ad, the page\'s playlist passes untouched', async () => {
             const fake = await open();
@@ -351,7 +433,7 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 // noted by scamorza/TwitchAdBlock and ryanbr/TwitchAdSolutions, MIT licence).
                 const reloads = r.messages.filter(m => m.key === 'ReloadPlayer');
                 assert.equal(reloads.length, 1, 'one reload, to AVC\n' + r.detail);
-                assert.equal(reloads[0].kind, undefined, 'a full reload\n' + r.detail);
+                assert.equal(reloads[0].kind, 'codec-avc', 'explicit move to AVC\n' + r.detail);
                 // The HEVC player never gets a blank segment (an ad segment's address, answered with blank AVC video).
                 for (const row of r.rows) assert.ok(!segments(row.text).some(u => u.includes('/ad-')), 'blank video given to the HEVC player at poll ' + row.i + '\n' + r.detail);
                 await fake.expectLine(/Live table: .* for a hevc player — it is reloaded in AVC/);

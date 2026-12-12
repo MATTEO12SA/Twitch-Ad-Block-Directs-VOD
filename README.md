@@ -1,8 +1,8 @@
 # Twitch Ad Block — Directs & VOD
 
-Un script qui bloque les pubs de Twitch, en direct comme en rediffusion, en gardant la qualité de l'image.
+Un script pour bloquer les pubs de Twitch, en direct et en rediffusion, et garder la meilleure qualité disponible.
 
-**Version 39.0.0** · pour [Violentmonkey](https://violentmonkey.github.io/get-it/) · [licence MIT](LICENSE)
+**Version 39.1.0** · pour [Violentmonkey](https://violentmonkey.github.io/get-it/) · [licence MIT](LICENSE)
 
 **[➜ Installer le script](https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js)** · [Nouveautés](.github/CHANGELOG.md) · [Signaler un problème](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues)
 
@@ -28,38 +28,35 @@ Dans Violentmonkey, ouvrir le script **TwitchAD VAFT MATTEO12SA**, remplacer tou
 
 | Pub | Où | Ce que tu vois à la place |
 |---|---|---|
-| Pubs vidéo (au début et au milieu) | Directs | Le direct continue, en qualité normale la plupart du temps, avec un petit bandeau « Pub bloquée ». |
-| Pub qui rétrécit le stream dans un coin | Directs | Le stream garde sa taille. |
-| Pubs fixes, dont la pub à la pause | Directs et rediffusions | Rien. |
-| Pubs vidéo (au début et au milieu) | Rediffusions et highlights | La vidéo démarre sans pub. |
+| Pubs vidéo (au début et au milieu) | Directs | Le direct continue si un flux sans pub est disponible. Un bandeau « Pub bloquée » apparaît. |
+| Pub qui rétrécit le stream dans un coin | Directs | Le stream garde sa taille si le script reconnaît l’annonce. |
+| Pubs fixes, dont la pub à la pause | Directs et rediffusions | Le script demande à Twitch de les désactiver. |
+| Pubs vidéo au format VAST pris en charge | Rediffusions et highlights | Le script filtre les demandes de pub au début et en cours de vidéo. |
 
-En plus :
+Le script essaie aussi de garder la qualité choisie dans un onglet masqué et de préserver le mode « Auto » et le son coupé après une pub.
 
-- **Onglet en arrière-plan :** Twitch baisse un direct caché en 360p au bout d'une minute environ. Le script garde la qualité choisie.
-- **Qualité « Auto » :** elle reste en « Auto » après une pub.
-- **Son coupé :** coupé avec le lecteur, il le reste après les pubs.
+## Nouveau dans la 39.1.0
 
-## Nouveau dans la 39.0.0
+- **Secours en panne.** Si un flux de remplacement est vide ou inaccessible, le script essaie le suivant. Il change aussi de flux si le secours reste bloqué pendant six secondes alors que le direct avance ou que la chaîne vient de s’ouvrir.
+- **Qualité de l’image.** Pour un direct en 1080p à 60 images par seconde, le script préfère par exemple un secours en 720p à 30 images par seconde à un 360p à 60.
+- **Retour au direct.** Le script arrête de lire le secours quand le direct reprend sans trou. Il évite de relancer le changement de format vidéo une fois la pub terminée.
+- **Lecteur bloqué.** Si la vidéo a déjà chargé la suite, le lecteur peut sauter le passage manquant. Quand un rechargement est nécessaire, la console en indique la raison.
 
-- **Qualité normale pendant la plupart des pubs**, grâce au flux de l'application Android de Twitch, demandé comme un autre spectateur.
-- **Plus de rechargement à la fin d'une pub** (sauf sur les chaînes en HEVC ou AV1), et la pub finit 3 à 5 secondes plus tôt.
-- **Quand toutes les sources ont la pub**, l'image revient sans passer par le 360p, et le lecteur reste plus près du direct.
-
-Tout le détail, version par version : [journal des versions](.github/CHANGELOG.md).
+[Voir tous les changements](.github/CHANGELOG.md)
 
 ## Comment ça marche
 
-- **Les pubs des directs** sont glissées par Twitch dans la vidéo elle-même. Le script garde ouverts d'autres flux de la même chaîne, demandés comme un autre spectateur (en premier celui de l'application Android de Twitch). Le plus souvent, ils n'ont pas la pub au même moment.
-- **Chaque morceau de 2 secondes du direct porte un numéro**, le même sur tous les flux. Pour chaque numéro, le script donne au lecteur le morceau sans pub. Le lecteur voit une seule vidéo continue, sans trou ni morceau rejoué.
-- **Les pubs fixes** sont refusées avec le réglage que Twitch utilise pour ses abonnés Turbo.
-- **Dans les rediffusions**, les demandes de pub sont filtrées avant d'arriver au lecteur.
+Twitch intègre les pubs vidéo au direct. Le script prépare d’autres accès à la chaîne, en commençant par celui de l’application Android (`mobile_feed`). Pendant une pub, il cherche le même passage sans publicité sur ces autres flux.
+
+Quand Twitch numérote les morceaux du direct, le script utilise ces numéros pour raccorder les flux. Si la numérotation manque sur un morceau du direct, le moteur précédent prend le relais pour cette session.
+
+Pour les pubs fixes, le script utilise le réglage de refus des abonnés Turbo. Pour les rediffusions, il filtre les demandes VAST reconnues qui passent par `XMLHttpRequest`.
 
 ## Limites
 
-- **Quand Twitch met la pub sur tous les flux** (certains comptes depuis décembre 2026), l'image reste figée pendant la pub, puis revient environ 5 secondes après sa fin, en qualité normale. Aucun bloqueur ne sait éviter ce cas.
-- **Sur les chaînes en HEVC ou AV1** (souvent en 1440p), le lecteur passe dans un format plus simple pendant la pub, puis revient à sa qualité à la fin. Chaque passage recharge le lecteur.
-- **Twitch change souvent son site.** Une pub peut alors passer : le script l'écrit dans la console (voir plus bas), et une mise à jour suit.
-- **Restent à confirmer à l'usage :** les chaînes en 1440p, les longues sessions, et le blocage d'une vraie pub au milieu d'une rediffusion.
+- Si aucun flux ne fournit le passage sans pub, l’image peut se figer jusqu’au retour du direct. Un secours de qualité inférieure, parfois en 360p, reste possible.
+- En HEVC ou AV1, souvent en 1440p, le lecteur peut devoir passer en AVC pendant la pub et revenir à son format à la fin. Chaque passage peut interrompre brièvement la lecture. Sans format compatible, le lecteur doit attendre.
+- Twitch peut changer son lecteur ou ses formats de pub. Les chaînes en 1440p, les longues sessions et une vraie pub au milieu d’une rediffusion restent à confirmer sur Twitch pour cette version.
 
 ## Réglages
 
@@ -68,10 +65,10 @@ Tout marche sans rien régler. Pour changer un réglage : sur twitch.tv, ouvrir 
 | Ce que tu veux | Ligne à coller |
 |---|---|
 | Revenir au moteur d'avant la 39.0.0 | `localStorage.setItem('matteo12sa_liveTable', 'false')` |
-| Recharger le lecteur à chaque fin de pub, comme avant la 38.3.0 | `localStorage.setItem('matteo12sa_nativeAdEnd', 'false')` |
+| Demander un rechargement en fin de pub, y compris avec le moteur à table | `localStorage.setItem('matteo12sa_nativeAdEnd', 'false')` |
 | Laisser Twitch baisser la qualité d'un onglet caché | `localStorage.setItem('matteo12sa_backgroundQuality', 'false')` |
 | Laisser passer la pub qui rétrécit le stream | `localStorage.setItem('matteo12sa_blockShrinkAds', 'false')` |
-| Laisser passer les pubs fixes | `localStorage.setItem('matteo12sa_blockDisplayAds', 'false')` |
+| Désactiver le refus des pubs fixes et à la pause | `localStorage.setItem('matteo12sa_blockDisplayAds', 'false')` |
 
 Pour revenir au réglage normal, même chose avec `localStorage.removeItem('…')` et le nom du réglage, par exemple `localStorage.removeItem('matteo12sa_liveTable')`. Les autres réglages, un par correction, sont dans le [journal des versions](.github/CHANGELOG.md).
 
@@ -83,12 +80,13 @@ Les lignes du script commencent par **MATTEO12SA**, en violet. Par défaut, seul
 
 | Ligne | Ce que ça veut dire |
 |---|---|
-| `Twitch Ad Block 39.0.0 chargé` | Le script est actif. |
+| `Twitch Ad Block 39.1.0 chargé` | Le script est actif. |
 | `Pub détectée sur … (mid-roll)` | Twitch envoie une pub. |
 | `Pub bloquée, flux de secours : mobile_feed` | La pub est remplacée par un flux sans pub. |
 | `Fin de la pub (37 s de blocage)` | Le direct normal reprend. |
 | `Retour au direct sans rechargement (retard 1.4 s)` | La pub est finie sans coupure, à 1,4 seconde du direct. |
-| `Rechargement du lecteur` | Le lecteur est relancé : chaîne en HEVC ou AV1, plus de 7 secondes de retard sur le direct, ou lecteur bloqué. |
+| `Rechargement du lecteur (passage en AVC pendant la pub, léger)` | Le lecteur change de format. D’autres motifs peuvent apparaître, par exemple un retard sur le direct ou une erreur du lecteur. |
+| `Numérotation du direct absente, passage au moteur 38.5.0` | Le script a activé le moteur précédent pour cette session. |
 | `Pub en incrustation empêchée sur …` | La pub qui rétrécit le stream est retirée. |
 | `Pubs fixes refusées à la source (dont la pub à la pause)` | Les pubs fixes sont refusées. |
 | `Pub VOD bloquée (…)` | Une pub de rediffusion est filtrée. |
@@ -96,13 +94,11 @@ Les lignes du script commencent par **MATTEO12SA**, en violet. Par défaut, seul
 > [!WARNING]
 > **`Une pub semble passer sans être bloquée : copie ces lignes pour la signaler`** (en orange) : une pub est peut-être passée, souvent après un changement de Twitch. Copie cette ligne et les suivantes dans un [signalement](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues).
 
-**Ces lignes ne viennent pas du script**, et sont sans danger :
+Ces messages peuvent aussi apparaître dans la console. À eux seuls, ils ne permettent pas de conclure que le script a un problème.
 
-- `[Violation] Permissions policy violation: unload is not allowed` : Twitch ou une autre extension.
-- `api.betterttv.net … 404` : BetterTTV cherche les emotes d'une chaîne qui n'en a pas.
-- `ERR_BLOCKED_BY_CLIENT` : le bloqueur de pubs du navigateur (uBlock Origin par exemple) a bloqué une demande.
-
-Le nom du script peut apparaître à côté de ces erreurs : les demandes de la page passent par lui, mais il ne les cause pas.
+- `[Violation] Permissions policy violation: unload is not allowed` peut venir de Twitch ou d’une extension.
+- `api.betterttv.net … 404` peut signaler une recherche d’emotes BetterTTV sans résultat.
+- `ERR_BLOCKED_BY_CLIENT` indique qu’une demande a été bloquée côté navigateur.
 
 **Journal détaillé :** `matteo12saDebug()` affiche tout ce que fait le script (en anglais), `matteo12saDebug(false)` revient aux lignes courtes. Le choix est gardé.
 

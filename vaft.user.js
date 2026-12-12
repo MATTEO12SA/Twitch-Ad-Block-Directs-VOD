@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAD VAFT MATTEO12SA
 // @namespace    https://github.com/MATTEO12SA/twitch-vaft-violentmonkey
-// @version      39.0.0
+// @version      39.1.0
 // @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions), filtre les pré-rolls et mid-rolls VOD VAST pris en charge, et refuse les pubs fixes dont la pub à la pause.
 // @updateURL    https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
@@ -55,7 +55,7 @@
     // its own), and the number it sets is above every fork's (ryanbr 100, others up to 685 in December 2026), so a
     // vaft loading after it stands down by its own test. Was 93 (vaft 68.5.7): ryanbr's 68.5.14 then ran beside it.
     const ourTwitchAdSolutionsVersion = 9999;// Used to prevent conflicts with outdated versions of the scripts
-    const MATTEO12SA_VERSION = '39.0.0';// MATTEO12SA: shown in the console; a test keeps it equal to @version
+    const MATTEO12SA_VERSION = '39.1.0';// MATTEO12SA: shown in the console; a test keeps it equal to @version
     vaftLog('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (window.top === window.self) vaftLog('Twitch Ad Block ' + MATTEO12SA_VERSION + ' chargé', 'info');
     window[Symbol.for('MATTEO12SA.vaft.version')] = MATTEO12SA_VERSION;// MATTEO12SA: quoted by the missed-ad alarm
@@ -130,7 +130,6 @@
         scope.ReloadPlayerAfterAd = true;// After the ad finishes do a player reload instead of pause/play
         scope.ReloadCooldownSeconds = 30;// Minimum seconds between reloads — breaks CSAI cascades triggered by reload
         scope.DisableReloadCap = false;// If true, buffer monitor reloads unlimited times (pre-v47 behavior, risk of cascade)
-        scope.DriftCorrectionRate = 1.1;// Playback rate for catching up to live edge after reload (0 = disable drift correction)
         scope.EarlyReloadPollThreshold = 3;// Number of consecutive all-stripped polls before triggering early reload (each poll ~2s, so 3 = ~6s, 5 = ~10s, 10 = ~20s; 0 = disable). Lowered from 5 to 3 to match the testing variant — field reports indicate faster early-reload recovers heavier SSAI breaks more cleanly. Override via localStorage twitchAdSolutions_earlyReloadPollThreshold.
         scope.PinBackupPlayerType = true;// Remember which backup player type worked and try it first on next ad break
         scope.PlayerReloadMinimalRequestsTime = 1500;
@@ -180,6 +179,14 @@
         scope.UntrackedAdReloadAskedAt = 0;// worker side: last reload asked for an untracked playlist
         scope.PictureByPicturePlaylists = new Set();// variants of Twitch's mini player: never tracked, on purpose
     }
+    // MATTEO12SA 39.1.0: the URL index also holds audio-only variants, which have no resolution.
+    function retireStream(streamInfo) {
+        if (!streamInfo) return;
+        streamInfo.Retired = true;
+        for (const url in StreamInfosByUrl) {
+            if (StreamInfosByUrl[url] === streamInfo) delete StreamInfosByUrl[url];
+        }
+    }
     function pruneStreamInfos() {
         const now = Date.now();
         // MATTEO12SA: a paused player polls nothing but resumes with the same playlists. If its stream is
@@ -195,11 +202,7 @@
         for (const channelName in StreamInfos) {
             const streamInfo = StreamInfos[channelName];
             if (!streamInfo || !streamInfo.LastSeenAt || ((now - streamInfo.LastSeenAt) > StreamInfoMaxAgeMs && anotherStreamActive)) {
-                if (streamInfo && streamInfo.Urls) {
-                    for (const url in streamInfo.Urls) {
-                        delete StreamInfosByUrl[url];
-                    }
-                }
+                retireStream(streamInfo);
                 delete StreamInfos[channelName];
             }
         }
@@ -244,6 +247,7 @@
             LastCleanNativeM3U8: null,
             LastCleanNativePlaylistAt: 0,
             // Backup player type cycling
+            BackupOpening: new Map(),
             BackupEncodingsM3U8Cache: [],
             ActiveBackupPlayerType: null,
             PinnedBackupPlayerType: null,
@@ -324,7 +328,7 @@
     }
     let isActivelyStrippingAds = false;
     let localStorageHookFailed = false;
-    const twitchWorkers = [];
+    const twitchWorkers = new Set();
     const hookedTwitchWorkers = new WeakSet();// MATTEO12SA: workers created through the hook, see checkUnhookedPlayerWorker
     const workerCrashReloads = [];// MATTEO12SA: times of the reloads after a worker crash, at most two per 5 minutes
     let cachedRootNode = null;// Cached #root DOM element (never changes in React SPAs)
@@ -419,8 +423,13 @@
             constructor(twitchBlobUrl, options) {
                 let isTwitchWorker = false;
                 try {
-                    isTwitchWorker = new URL(twitchBlobUrl).origin.endsWith('.twitch.tv');
+                    const address = new URL(String(twitchBlobUrl), document.baseURI);
+                    isTwitchWorker = address.protocol === 'blob:' && address.origin === location.origin && address.origin.endsWith('.twitch.tv');
+                    if (isTwitchWorker) twitchBlobUrl = address.href;
                 } catch {}
+                // Only classic Twitch blobs can be evaluated here. A module or an external file needs
+                // its native import base, MIME type and loading semantics.
+                if (options?.type === 'module') isTwitchWorker = false;
                 if (!isTwitchWorker) {
                     super(twitchBlobUrl, options);
                     vaftLog('[AD DEBUG] Non-Twitch worker skipped: ' + twitchBlobUrl);
@@ -477,6 +486,7 @@
                     ${tableBreakEnded.toString()}
                     ${tableLogBlank.toString()}
                     ${tableStripped.toString()}
+                    ${tableWaitingPlaylist.toString()}
                     ${serveLiveTable.toString()}
                     ${processPlaylist.toString()}
                     ${hookWorkerFetch.toString()}
@@ -486,13 +496,13 @@
                     ${keepBackupsReady.toString()}
                     ${gqlRequest.toString()}
                     ${parseAttributes.toString()}
-                    ${getWasmWorkerJs.toString()}
                     ${fetchPlaylistWithin.toString()}
                     ${getServerTimeFromM3u8.toString()}
                     ${replaceServerTimeInM3u8.toString()}
+                    ${retireStream.toString()}
                     ${pruneStreamInfos.toString()}
                     ${createStreamInfo.toString()}
-                    const workerString = getWasmWorkerJs('${twitchBlobUrl.replaceAll("'", "%27")}');
+                    const workerString = ${JSON.stringify(prefetchedWorkerJs)};
                     declareOptions(self);
                     vaftLog.debug = ${vaftLog.debug === true};
                     if (!self.__tasPruneInterval) {
@@ -615,11 +625,18 @@
                     injectedBlobUrl = URL.createObjectURL(new Blob([newBlobStr]));
                     super(injectedBlobUrl, options);
                 }
-                twitchWorkers.length = 0;
-                twitchWorkers.push(this);
+                // The latest blob can belong to a secondary player. Update all surviving workers.
+                for (const ref of twitchWorkers) if (!ref.deref()) twitchWorkers.delete(ref);
+                if (typeof WeakRef === 'function') twitchWorkers.add(new WeakRef(this));
+                else {
+                    twitchWorkers.clear();
+                    twitchWorkers.add({ deref: () => this });
+                }
                 hookedTwitchWorkers.add(this);
                 this.addEventListener('message', (e) => {
-                    if (e.data.key == 'UpdateAdBlockBanner') {
+                    const activeWorker = playerForMonitoringBuffering?.player?.core?.worker;
+                    if (activeWorker && activeWorker !== this && hookedTwitchWorkers.has(activeWorker)) return;
+                    if (e.data?.key == 'UpdateAdBlockBanner') {
                         updateAdblockBanner(e.data);
                         // Track backup stream switches (start and end of ad break)
                         if (e.data.hasAds !== !!playerBufferState.inAdBreak) {
@@ -631,12 +648,6 @@
                         }
                         playerBufferState.inAdBreak = !!e.data.hasAds;
                         playerBufferState.allBackupsAdLaden = e.data.allBackupsAdLaden === true;// MATTEO12SA
-                        // Clear drift catch-up when ads start — don't run 1.1x during ad handling
-                        if (e.data.hasAds && (driftCatchUpInterval || driftCatchUpTimeout)) {
-                            if (driftCatchUpInterval) { clearInterval(driftCatchUpInterval); driftCatchUpInterval = null; }
-                            if (driftCatchUpTimeout) { clearTimeout(driftCatchUpTimeout); driftCatchUpTimeout = null; }
-                            try { getPlayerVideoElement().playbackRate = 1.0; } catch {}
-                        }
                     } else if (e.data.key == 'MissedAdAlarm') {
                         // MATTEO12SA: the worker's clue goes to the missed-ad alarm, which writes the whole report.
                         window.dispatchEvent(new CustomEvent('matteo12sa-missed-ad', { detail: String(e.data.clue) }));
@@ -664,7 +675,7 @@
                     }
                 });
                 this.addEventListener('message', async event => {
-                    if (event.data.key == 'FetchRequest') {
+                    if (event.data?.key == 'FetchRequest') {
                         const fetchRequest = event.data.value;
                         const responseData = await handleWorkerFetchRequest(fetchRequest);
                         this.postMessage({
@@ -703,7 +714,7 @@
                         workerCrashReloads.push(crashNow);
                         vaftLog('[AD DEBUG] IVS WASM worker crashed: ' + errorText + ' — triggering hard reload to recover');
                         vaftLog('Le lecteur vidéo a planté, rechargement automatique', 'warn');
-                        try { doTwitchPlayerTask(false, true, 'early'); } catch (err) {
+                        try { doTwitchPlayerTask(false, true, 'early', false, false, 'erreur du moteur vidéo'); } catch (err) {
                             vaftLog('[AD DEBUG] Worker crash recovery failed: ' + err.message);
                         }
                     };
@@ -770,14 +781,19 @@
         vaftLog('[AD DEBUG] hookWorkerFetch (vaft)');
         const BLANK_MP4 = new Blob([Uint8Array.from(atob('AAAAKGZ0eXBtcDQyAAAAAWlzb21tcDQyZGFzaGF2YzFpc282aGxzZgAABEltb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAYagAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAABqHRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAURtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAALuAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAADvbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAACzc3RibAAAAGdzdHNkAAAAAAAAAAEAAABXbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAALuAAAAAAAAzZXNkcwAAAAADgICAIgABAASAgIAUQBUAAAAAAAAAAAAAAAWAgIACEZAGgICAAQIAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAAeV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAoAAAAFoAAAAAAGBbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAA9CQAAAAABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABLG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAOxzdGJsAAAAoHN0c2QAAAAAAAAAAQAAAJBhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAoABaABIAAAASAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAOmF2Y0MBTUAe/+EAI2dNQB6WUoFAX/LgLUBAQFAAAD6AAA6mDgAAHoQAA9CW7y4KAQAEaOuPIAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAASG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAC4AAAAAAoAAAAAAACB0cmV4AAAAAAAAAAIAAAABAACCNQAAAAACQAAA'), c => c.charCodeAt(0))], {type: 'video/mp4'});
         const realFetch = fetch;
-        fetch = async function(url, options) {
-            if (typeof url === 'string') {
+        fetch = async function(input, options) {
+            const request = typeof Request === 'function' && input instanceof Request;
+            let url = typeof input === 'string' ? input : request ? input.url : input instanceof URL ? input.href : '';
+            if (url) {
+                url = url.trimEnd();
+                // Preserve credentials, signals, headers and the original Request for unchanged addresses.
+                const read = () => realFetch(request && url !== input.url ? new Request(url, input) : request ? input : url, options);
                 if (AdSegmentCache.has(url)) {
                     BlankSegmentsServed++;// MATTEO12SA 38.3.0
                     return new Response(BLANK_MP4);
                 }
-                url = url.trimEnd();
-                if (url.endsWith('m3u8')) {
+                const path = url.split(/[?#]/, 1)[0];
+                if (path.endsWith('.m3u8') && !path.includes('/channel/hls/')) {
                     return new Promise(function(resolve, reject) {
                         const processAfter = async function(response) {
                             if (response.status === 200) {
@@ -787,13 +803,9 @@
                                 resolve(response);
                             }
                         };
-                        realFetch(url, options).then(function(response) {
-                            return processAfter(response);// MATTEO12SA: chain it, so a processing error rejects the request instead of hanging it
-                        })['catch'](function(err) {
-                            reject(err);
-                        });
+                        read().then(processAfter).catch(reject);
                     });
-                } else if (url.includes('/channel/hls/') && !url.includes('picture-by-picture')) {
+                } else if (path.includes('/channel/hls/') && !url.includes('picture-by-picture')) {
                     V2API = url.includes('/api/v2/');
                     const parsedUrl = new URL(url);
                     const channelName = parsedUrl.pathname.match(/([^\/]+)(?=\.\w+$)/)?.[0];
@@ -810,13 +822,24 @@
                                 let streamInfo = StreamInfos[channelName];
                                 // MATTEO12SA: only checked when the cached master has a variant URL to test; fetching undefined
                                 // rejected, and with it the player's master playlist request.
-                                const cachedVariantUrl = streamInfo?.EncodingsM3U8?.match(/^https:.*\.m3u8$/m)?.[0];
+                                const cachedVariantUrl = streamInfo?.EncodingsM3U8?.match(/^https:.*\.m3u8(?:\?[^\r\n]*)?$/m)?.[0];
                                 // MATTEO12SA 38.2.0: 8 s at most, and no answer in that time proves no restart: the stream's state
                                 // is kept (dropped, in the middle of a break, the break was forgotten). Only a real answer other
-                                // than 200 means the cached encodings are dead.
-                                const keptMasterCheck = streamInfo != null && streamInfo.EncodingsM3U8 != null && cachedVariantUrl ? await fetchPlaylistWithin(realFetch, cachedVariantUrl) : null;
-                                if (keptMasterCheck && keptMasterCheck.status !== 200 && !keptMasterCheck.timedOut) {
-                                    // The cached encodings are dead (the stream probably restarted)
+                                // than 200 or an explicit network failure makes us switch to the new master.
+                                let keptMasterCheck;
+                                if (cachedVariantUrl) {
+                                    try {
+                                        keptMasterCheck = await fetchPlaylistWithin(realFetch, cachedVariantUrl);
+                                    } catch {
+                                        // Only the old variant failed. The new master has already answered successfully.
+                                        vaftLog('[AD DEBUG] Cached variant unreachable, using the new master');
+                                        keptMasterCheck = { status: 0 };
+                                    }
+                                }
+                                if (streamInfo !== StreamInfos[channelName]) {
+                                    streamInfo = StreamInfos[channelName];
+                                } else if (keptMasterCheck && keptMasterCheck.status !== 200 && !keptMasterCheck.timedOut) {
+                                    retireStream(streamInfo);
                                     streamInfo = null;
                                 }
                                 if (streamInfo == null || streamInfo.EncodingsM3U8 == null) {
@@ -832,7 +855,7 @@
                                         const tokenInfo = JSON.parse(parsedUrl.searchParams.get('token') || '{}');
                                         streamInfo.ViewerAdFree = tokenInfo.hide_ads === true || tokenInfo.show_ads === false;
                                     } catch {}
-                                    const lines = encodingsM3u8.split(/\r?\n/);
+                                    const lines = encodingsM3u8.split(/\r?\n/).map(line => line.trimEnd());
                                     for (let i = 0; i < lines.length - 1; i++) {
                                         if (lines[i].startsWith('#EXT-X-STREAM-INF') && lines[i + 1].includes('.m3u8')) {
                                             const attributes = parseAttributes(lines[i]);
@@ -909,6 +932,7 @@
                                                                 newResolutionInfo = candidate;
                                                             }
                                                         }
+                                                        if (!newResolutionInfo) continue;
                                                         vaftLog('ModifiedM3U8 swap ' + resSettings[codecsKey] + ' to ' + newResolutionInfo.Codecs + ' oldRes:' + oldResolution + ' newRes:' + newResolutionInfo.Resolution);
                                                         lines[i] = lines[i].replace(/CODECS="[^"]+"/, `CODECS="${newResolutionInfo.Codecs}"`);
                                                         // Copy media-group attributes from the closest non-HEVC variant so the
@@ -936,16 +960,12 @@
                                 resolve(response);
                             }
                         };
-                        realFetch(url, options).then(function(response) {
-                            return processAfter(response);// MATTEO12SA: chain it, so a processing error rejects the request instead of hanging it
-                        })['catch'](function(err) {
-                            reject(err);
-                        });
+                        read().then(processAfter).catch(reject);
                     });
-                } else if (url.includes('/channel/hls/')) {
+                } else if (path.includes('/channel/hls/')) {
                     // MATTEO12SA: a picture-by-picture master (Twitch's mini player) is never tracked, on purpose. Its variants
                     // are remembered so the untracked-playlist reload does not take them for a stream the engine lost.
-                    return realFetch(url, options).then(async function(response) {
+                    return read().then(async function(response) {
                         if (response.status === 200) {
                             try {
                                 if (PictureByPicturePlaylists.size > 50) PictureByPicturePlaylists.clear();
@@ -2422,32 +2442,35 @@
     // An ad segment has none: the ad comes after a DISCONTINUITY, and the number comes back with the live stream after it
     // (ryanbr's captures of 2-3 Dec 2026, MIT licence, read as data). From a stream's first ad on, the player is given a
     // playlist written from a table of these numbers: a number comes from the page's own playlist when it has it, from a
-    // backup when the ad took its place, and as a blank video when no stream has it. To the player it is one stream: its
-    // numbers never go back, its clock never jumps, no ad is ever shown, and the end of the break changes nothing for it
-    // (no reload, no 360p kept). Before a stream's first ad its playlists pass untouched; the table only notes what the
+    // backup when the ad took its place, and as a blank video when no stream has it and AVC is safe. Most breaks
+    // end without a reload. Before a stream's first ad its playlists pass untouched; the table only notes what the
     // player has. The idea is scamorza/TwitchAdBlock's "live-sequence ledger" (MIT licence), read, not copied. Off with
     // localStorage 'matteo12sa_liveTable' = 'false' (the engine of 38.5.0).
     function tableParse(text) {
         // elapsed / total / head: Twitch's own lines about the playlist (seconds of stream at its first segment, at its
         // end, and its session lines), given on to the player.
         const parsed = { ok: false, mediaSequence: null, targetDuration: null, version: null, ended: false, hasAds: false, items: [], segments: 0, firstLive: null, lastLive: null, hasAdSegment: false, liveAfterAds: 0,
-            elapsed: NaN, total: NaN, head: [] };
-        if (typeof text !== 'string' || !text.includes('#EXTM3U')) return parsed;
+            elapsed: NaN, total: NaN, head: [], discSeq: 0, unnumberedLive: false, slots: [] };
+        if (typeof text !== 'string' || !text.trimStart().startsWith('#EXTM3U')) return parsed;
         parsed.ok = true;
         parsed.hasAds = hasAdTags(text);
         const tag = (line, name) => line.startsWith(name) ? line.slice(name.length) : null;
         // headerLive: the number written before the first segment. When ads open the playlist, it numbers the first live
         // segment after them (B-060).
+        let cue = false, cut = false;
         let live = null, headerLive = null, pdt = NaN, dur = null, title = null, map = null, value;
         for (const raw of text.split(/\r?\n/)) {
             const line = raw.trim();
             if (!line) continue;
             if (line[0] !== '#') {
                 // A segment titled other than live is an ad, numbered or not, and nothing after it is numbered until Twitch numbers again.
-                const isLive = title !== null && title.startsWith('live');
+                const isLive = !cue && title !== null && title.startsWith('live') &&
+                    !(parsed.hasAds && AdSegmentURLPatterns.some(pattern => line.includes(pattern)));
                 if (!isLive) live = null;
                 else if (live === null && headerLive !== null && !parsed.firstLive) live = headerLive;
-                const item = { n: live, url: line, dur: dur > 0 ? dur : 2, pdt, map, hint: false, index: parsed.segments++ };
+                // MATTEO12SA 39.1.0: missing Twitch numbering does not make live content an ad.
+                if (isLive && live === null) parsed.unnumberedLive = true;
+                const item = { n: live, url: line, cut, dur: dur > 0 ? dur : 2, pdt, map, hint: false, index: parsed.segments++ };
                 parsed.items.push(item);
                 if (live !== null) {
                     if (!parsed.firstLive) parsed.firstLive = item;
@@ -2455,19 +2478,28 @@
                     parsed.liveAfterAds++;
                     live++;
                 } else {
-                    parsed.hasAdSegment = true;
+                    if (!isLive) parsed.hasAdSegment = true;
                     parsed.liveAfterAds = 0;
                 }
-                pdt = NaN; dur = null; title = null;
+                pdt = NaN; dur = null; title = null; cut = false;
             } else if ((value = tag(line, '#EXT-X-TWITCH-PREFETCH:')) !== null) {
                 parsed.items.push({ n: live, url: value.trim(), dur: 2, pdt: NaN, map, hint: true, index: -1 });
                 if (live !== null) live++;
             } else if ((value = tag(line, '#EXT-X-TWITCH-LIVE-SEQUENCE:')) !== null) {
-                const n = parseInt(value, 10);
-                live = Number.isFinite(n) ? n : null;
+                const n = /^\d+$/.test(value) ? Number(value) : NaN;
+                live = Number.isSafeInteger(n) ? n : null;
                 if (parsed.segments === 0) headerLive = live;
-            } else if (line.startsWith('#EXT-X-DISCONTINUITY')) {
+            } else if ((value = tag(line, '#EXT-X-DISCONTINUITY-SEQUENCE:')) !== null) {
+                parsed.discSeq = parseInt(value, 10) || 0;
+            } else if (line === '#EXT-X-DISCONTINUITY') {
                 live = null;
+                cut = true;
+            } else if (line.startsWith('#EXT-X-CUE-OUT')) {
+                cue = true;
+            } else if (line.startsWith('#EXT-X-CUE-IN')) {
+                cue = false;
+            } else if (line.startsWith('#EXT-X-DATERANGE:') && line.includes('CLASS="twitch-maf-ad"')) {
+                parsed.slots.push(line);
             } else if ((value = tag(line, '#EXTINF:')) !== null) {
                 const comma = value.indexOf(',');
                 dur = parseFloat(comma < 0 ? value : value.slice(0, comma));
@@ -2503,7 +2535,8 @@
         let lane = streamInfo.TableLanes[url];
         if (!lane) {
             lane = streamInfo.TableLanes[url] = {
-                url, rows: new Map(), blanks: new Map(), hints: new Map(), clock: new Map(), pick: new Map(), hintPick: new Map(), tags: new Map(), discSeq: 0,
+                url, rows: new Map(), blanks: new Map(), hints: new Map(), clock: new Map(), pick: new Map(), hintPick: new Map(), tags: new Map(),
+                cuts: new Set(), discSeq: null, offset: null, generation: 0, tailGap: false,
                 low: null, top: null, mainEdge: null, skipTo: null, servedFrom: null, servedTo: null, lastMs: null, lastText: null, rawServedTo: null, rawLiveTo: null,
                 holeAt: null, holeSince: 0, progressAt: 0, targetDuration: null, version: null, mainEnded: null, mainSeenAt: 0, mainMs: null, mainK: null,
                 breakActive: false, breakEndedAt: 0, backup: null, backupFirst: null, backupDelivered: false, backupTried: new Set(), backupRounds: 0,
@@ -2553,7 +2586,11 @@
     // live segments around them. Each one is answered with a blank video (AdSegmentCache), and given only when no stream
     // has its moment.
     function tableAbsorbBlanks(lane, parsed, now) {
-        if (!Number.isFinite(parsed.mediaSequence)) return;
+        if (!Number.isFinite(parsed.mediaSequence)) {
+            // No position for the table. The original ad addresses still need filtering.
+            for (const item of parsed.items) if (item.n === null) AdSegmentCache.set(item.url, now);
+            return;
+        }
         let k = lane.mainK;
         if (k === null && parsed.firstLive) k = parsed.mediaSequence + parsed.firstLive.index - parsed.firstLive.n;
         for (const item of parsed.items) {
@@ -2578,13 +2615,16 @@
     // that the first table it gets continues it (same numbers, same dates).
     function tableObserve(url, textStr, streamInfo) {
         const parsed = tableParse(textStr);
-        if (!parsed.ok || parsed.hasAds || parsed.hasAdSegment || !parsed.firstLive || !Number.isFinite(parsed.mediaSequence)) return;
+        if (!parsed.ok || parsed.hasAds || parsed.hasAdSegment || parsed.unnumberedLive || !parsed.firstLive || !Number.isFinite(parsed.mediaSequence)) return;
         const lane = tableLane(streamInfo, url);
         lane.mainSeenAt = Date.now();
         if (parsed.targetDuration) lane.targetDuration = parsed.targetDuration;
         if (parsed.version) lane.version = parsed.version;
         lane.mainMs = parsed.mediaSequence;
         lane.mainK = parsed.mediaSequence + parsed.firstLive.index - parsed.firstLive.n;
+        lane.offset = lane.mainK;
+        lane.discSeq = parsed.discSeq;
+        lane.cuts.clear();
         if (streamInfo.TableOffset == null) streamInfo.TableOffset = lane.mainK;
         for (const item of parsed.items) {
             if (item.hint || (lane.low !== null && item.n < lane.low)) continue;
@@ -2596,11 +2636,9 @@
             if (lane.top === null || item.n > lane.top) lane.top = item.n;
             tableReach(lane, item.n);
         }
-        if (lane.mainK === streamInfo.TableOffset) {
-            lane.servedFrom = parsed.firstLive.n;
-            lane.servedTo = Math.max(lane.servedTo ?? -Infinity, parsed.lastLive.n);
-            lane.lastMs = parsed.mediaSequence;
-        }
+        lane.servedFrom = parsed.firstLive.n;
+        lane.servedTo = Math.max(lane.servedTo ?? -Infinity, parsed.lastLive.n);
+        lane.lastMs = parsed.mediaSequence;
         tablePrune(lane, parsed.firstLive.n - 40);
     }
     // The playlist given to the player: at most 30 s of consecutive numbers, never starting below the last one given (a
@@ -2645,7 +2683,7 @@
             // After the page's own playlist was given (an opening ad with nothing else): numbers above all it gave, at
             // positions after its own.
             let floor = Math.max(lane.servedTo ?? -Infinity, lane.rawLiveTo ?? -Infinity);
-            if (streamInfo.TableOffset != null) floor = Math.max(floor, lane.rawServedTo - streamInfo.TableOffset);
+            if (lane.offset != null) floor = Math.max(floor, lane.rawServedTo - lane.offset);
             start = nextAbove(floor);
         } else if (lane.servedFrom === null) {
             start = top;
@@ -2661,7 +2699,8 @@
         let hi = start;
         while (sourceOf(hi + 1)) hi++;
         if (hi < top) {
-            const canFill = lane.breakActive && (lane.backup ? lane.backupFirst === null || lane.backupFirst <= hi + 1 : lane.backupPolling);
+            const canFill = tableWantsBackup(lane, now) &&
+                (lane.backup ? lane.backupFirst === null || lane.backupFirst <= hi + 1 : lane.backupPolling);
             if (lane.holeAt !== hi + 1) {
                 lane.holeAt = hi + 1;
                 lane.holeSince = now;
@@ -2682,21 +2721,21 @@
             seconds += durOf(lo);
         }
         if (resume) {
-            if (streamInfo.TableOffset == null) streamInfo.TableOffset = lane.rawServedTo + 1 - lo;
+            if (lane.offset == null) lane.offset = lane.rawServedTo + 1 - lo;
             lane.rawServedTo = lane.rawLiveTo = null;
-        } else if (streamInfo.TableOffset == null) {
-            streamInfo.TableOffset = lane.mainMs !== null ? lane.mainMs - lo : 0;
+        } else if (lane.offset == null) {
+            lane.offset = lane.mainK ?? streamInfo.TableOffset ?? (lane.mainMs !== null ? lane.mainMs - lo : 0);
         }
+        if (streamInfo.TableOffset == null) streamInfo.TableOffset = lane.offset;
         let maxDur = 0;
         for (let n = lo; n <= hi; n++) maxDur = Math.max(maxDur, durOf(n));
-        const ms = lo + streamInfo.TableOffset;
-        // A cut (EXT-X-DISCONTINUITY) stands between segments of two streams (the page's, one backup session, the blank
-        // video), as HLS asks: each has its own timestamps and picture size. The cuts that left the playlist are counted
-        // in EXT-X-DISCONTINUITY-SEQUENCE.
-        if (lane.servedFrom !== null && lo > lane.servedFrom) {
-            for (let k = lane.servedFrom + 1; k <= lo; k++) {
-                const before = lane.tags.get(k - 1), tag = lane.tags.get(k);
-                if (before !== undefined && tag !== undefined && before !== tag) lane.discSeq++;
+        const ms = lo + lane.offset;
+        // Count actual cuts leaving the window, including a MAP change on the same source.
+        // Iterate the small set of cuts, never a potentially large gap in live numbers.
+        for (const n of lane.cuts) {
+            if (n <= lo) {
+                lane.discSeq++;
+                lane.cuts.delete(n);
             }
         }
         const lines = ['#EXTM3U', '#EXT-X-VERSION:' + Math.max(3, lane.version || 3), '#EXT-X-TARGETDURATION:' + Math.max(lane.targetDuration || 0, Math.ceil(maxDur)),
@@ -2741,7 +2780,8 @@
                 lane.clock.set(n, t);
             }
             const newMap = source !== 'blank' && segment.map && segment.map !== lastMap;
-            if (cut || (newMap && lastMap !== undefined)) lines.push('#EXT-X-DISCONTINUITY');
+            if (cut || (newMap && lastMap !== undefined) || (n > lo && segment.cut)) lane.cuts.add(n);
+            if (lane.cuts.has(n)) lines.push('#EXT-X-DISCONTINUITY');
             if (newMap) {
                 lines.push('#EXT-X-MAP:' + segment.map);
                 lastMap = segment.map;
@@ -2786,26 +2826,38 @@
             if (!resolution) continue;
             if (family !== 'unknown' && videoCodecFamily(attributes['CODECS']) !== family) continue;
             const [w, h] = String(resolution).split('x').map(Number);
-            const score = (resolution === want.Resolution ? 0 : 2) + (attributes['FRAME-RATE'] == want.FrameRate ? 0 : 1);
+            if (!(w > 0 && h > 0)) continue;
+            const score = attributes['FRAME-RATE'] == want.FrameRate ? 0 : 1;
             const delta = Math.abs(w * h - width * height);
-            if (!best || score < best.score || (score === best.score && delta < best.delta)) best = { url: next, resolution, score, delta };
+            // Prefer a nearby resolution over matching fps at the cost of a much smaller picture.
+            if (!best || delta < best.delta || (delta === best.delta && score < best.score)) best = { url: next, resolution, score, delta };
         }
         return best;
     }
     // A backup session of its own (token and usher master), kept in the stream's cache.
     async function tableOpenSession(streamInfo, playerType, realFetch) {
-        delete streamInfo.BackupSessionAdSince[playerType];
-        const response = await getAccessToken(streamInfo.ChannelName, playerType);
-        if (response.status !== 200) return null;
-        const json = await response.json();
-        const spat = json?.data?.streamPlaybackAccessToken || json?.streamPlaybackAccessToken;
-        if (!spat) return null;
-        const masterResponse = await fetchPlaylistWithin(realFetch, backupMasterUrl(streamInfo, spat), 5000);
-        if (masterResponse.status !== 200) return null;
-        const master = await masterResponse.text();
-        streamInfo.BackupEncodingsM3U8Cache[playerType] = master;
-        streamInfo.BackupSessionStartedAt[playerType] = Date.now();
-        return master;
+        // Warm-up and the first ad poll share one request per stream and type.
+        const opening = streamInfo.BackupOpening;
+        if (opening.has(playerType)) return opening.get(playerType);
+        const load = async () => {
+            const response = await getAccessToken(streamInfo.ChannelName, playerType);
+            if (response.status !== 200 || streamInfo.Retired) return null;
+            const json = await response.json();
+            const spat = json?.data?.streamPlaybackAccessToken || json?.streamPlaybackAccessToken;
+            if (!spat?.value || !spat.signature) return null;
+            const masterResponse = await fetchPlaylistWithin(realFetch, backupMasterUrl(streamInfo, spat), 5000);
+            if (masterResponse.status !== 200) return null;
+            const master = await masterResponse.text();
+            if (streamInfo.Retired || opening.get(playerType) !== request || !master.includes('#EXT-X-STREAM-INF:')) return null;
+            delete streamInfo.BackupSessionAdSince[playerType];
+            streamInfo.BackupEncodingsM3U8Cache[playerType] = master;
+            streamInfo.BackupSessionStartedAt[playerType] = Date.now();
+            return master;
+        };
+        const request = load();
+        opening.set(playerType, request);
+        try { return await request; }
+        finally { if (opening.get(playerType) === request) opening.delete(playerType); }
     }
     function tableBackupTypes() {
         return PreferLowQualityBackup ? [...BackupPlayerTypes, 'autoplay'] : [...BackupPlayerTypes];
@@ -2821,7 +2873,7 @@
         const report = [];
         try {
             for (const playerType of WarmBackupTypes) {
-                if (streamInfo.IsShowingAd) break;
+                if (streamInfo.IsShowingAd || streamInfo.Retired || streamInfo.TableDisabled) break;
                 const age = Date.now() - (streamInfo.BackupSessionStartedAt[playerType] || 0);
                 if (streamInfo.BackupEncodingsM3U8Cache[playerType] && age < WarmBackupMaxAgeMs) continue;
                 try {
@@ -2837,12 +2889,15 @@
     }
     // The next backup type for this table: its session (kept ready, or opened now) and its variant for the player's
     // quality. False once every type was tried.
-    async function tableOpenBackup(streamInfo, lane, realFetch) {
+    async function tableOpenBackup(streamInfo, lane, realFetch, generation) {
+        const active = () => !streamInfo.Retired && !streamInfo.TableDisabled && lane.breakActive &&
+            generation === lane.generation && tableWantsBackup(lane, Date.now());
         const want = streamInfo.Urls[lane.url];
         if (!want) return false;
         const types = tableBackupTypes();
         for (let index = 0; index < types.length; index++) {
             const playerType = types[index];
+            if (!active()) return false;
             if (lane.backupTried.has(playerType)) continue;
             lane.backupTried.add(playerType);
             try {
@@ -2850,6 +2905,7 @@
                 const age = Date.now() - (streamInfo.BackupSessionStartedAt[playerType] || 0);
                 const kept = !!master && age < WarmBackupMaxAgeMs;
                 if (!kept) master = await tableOpenSession(streamInfo, playerType, realFetch);
+                if (!active()) return false;
                 if (!master) {
                     vaftLog('[AD DEBUG] Live table: no ' + playerType + ' session');
                     continue;
@@ -2860,7 +2916,7 @@
                     vaftLog('[AD DEBUG] Live table: ' + playerType + ' has no ' + videoCodecFamily(want.Codecs) + ' variant');
                     continue;
                 }
-                lane.backup = { playerType, url: variant.url, resolution: variant.resolution, index, misses: 0 };
+                lane.backup = { playerType, url: variant.url, resolution: variant.resolution, index, lastLive: null, advancedAt: Date.now() };
                 lane.backupFirst = null;
                 (streamInfo.TableSpent || (streamInfo.TableSpent = new Set())).add(playerType);
                 vaftLog('[AD DEBUG] Live table: backup ' + playerType + ' at ' + variant.resolution + (kept ? ' (session kept ready, ' + Math.round(age / 1000) + ' s old)' : ' (session opened now)'));
@@ -2877,34 +2933,38 @@
     function tableMoveToAvc(streamInfo, lane, why) {
         const want = streamInfo.Urls[lane.url];
         const family = want ? videoCodecFamily(want.Codecs) : 'unknown';
-        if ((family !== 'hevc' && family !== 'av1') || !streamInfo.ModifiedM3U8) return false;
+        if (family !== 'hevc' && family !== 'av1') return false;
+        // Never feed an AVC blank to an enhanced decoder, even on an enhanced-only master.
+        if (!lane.breakActive || !streamInfo.IsShowingAd || !streamInfo.ModifiedM3U8) return true;
         if (!streamInfo.IsUsingModifiedM3U8) {
             streamInfo.IsUsingModifiedM3U8 = true;
             streamInfo.LastPlayerReload = Date.now();
             vaftLog('[AD DEBUG] Live table: ' + why + ' for a ' + family + ' player — it is reloaded in AVC');
-            postMessage({ key: 'ReloadPlayer' });
+            postMessage({ key: 'ReloadPlayer', kind: 'codec-avc' });
         }
         return true;
     }
     function tableWantsBackup(lane, now) {
-        return now - lane.mainSeenAt < 12000 && (lane.breakActive || now - lane.breakEndedAt < 20000);
+        return now - lane.mainSeenAt < 12000 && (lane.breakActive ||
+            (lane.tailGap && !!lane.backup && now - lane.breakEndedAt < 20000));
     }
-    // Reads the backup every second while the break lasts (and 20 s after it, while the page's playlist may still lack
-    // numbers): every live number it lists goes into the table, whatever else it carries. One that carries an ad itself
-    // (its own break, or its opening ad) gives way to the next type; once every type was tried, they are read again 4 s
-    // later, each in its session until that session has carried an ad for 60 s.
+    // Read one backup at a time. After a break only an existing session may finish filling a real gap.
     async function tablePollBackup(streamInfo, lane, realFetch) {
         if (lane.backupPolling) return;
+        const generation = lane.generation;
+        const current = () => generation === lane.generation && !streamInfo.Retired &&
+            !streamInfo.TableDisabled && tableWantsBackup(lane, Date.now());
         lane.backupPolling = true;
         const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
         try {
-            while (tableWantsBackup(lane, Date.now())) {
+            while (current()) {
                 if (!lane.backup) {
                     if (Date.now() < lane.backupWaitUntil) {
                         await sleep(500);
                         continue;
                     }
-                    if (await tableOpenBackup(streamInfo, lane, realFetch)) continue;
+                    if (await tableOpenBackup(streamInfo, lane, realFetch, generation)) continue;
+                    if (!current() || !lane.breakActive) break;
                     streamInfo.AllBackupsAdLaden = true;
                     // No backup in the player's codec (HEVC or AV1): the player goes to AVC.
                     if (lane.codecMissing > 0 && !streamInfo.IsUsingModifiedM3U8 && tableMoveToAvc(streamInfo, lane, 'no backup in its codec')) break;
@@ -2925,32 +2985,48 @@
                     continue;
                 }
                 const backup = lane.backup;
-                const response = await fetchPlaylistWithin(realFetch, backup.url, 4000);
-                const text = response.status === 200 ? await response.text() : '';
-                if (lane.backup !== backup) continue;
-                if (!text) {
-                    if (++backup.misses >= 3) {
-                        vaftLog('[AD DEBUG] Live table: backup ' + backup.playerType + ' does not answer (HTTP ' + response.status + ') — next type');
-                        streamInfo.BackupEncodingsM3U8Cache[backup.playerType] = null;
-                        lane.backup = null;
-                        continue;
-                    }
-                } else {
-                    const parsed = tableParse(text);
-                    const simulatedAd = SimulatedAdsDepth > 0 && backup.index < SimulatedAdsDepth - 1;
-                    if (!simulatedAd && parsed.firstLive) tableAbsorb(lane, parsed, 'backup', 'backup ' + backup.playerType + ' ' + backup.url);
+                let parsed = null;
+                try {
+                    const response = await fetchPlaylistWithin(realFetch, backup.url, 4000);
+                    if (response.status === 200) parsed = tableParse(await response.text());
+                } catch (err) {
+                    vaftLog('[AD DEBUG] Backup network failure: ' + backup.playerType + ' (' + err.name + ')');
+                }
+                if (!current() || lane.backup !== backup) break;
+                const simulatedAd = SimulatedAdsDepth > 0 && backup.index < SimulatedAdsDepth - 1;
+                const ad = parsed?.hasAds || simulatedAd;
+                const last = parsed?.lastLive?.n;
+                const usable = parsed?.ok && !parsed.ended && !parsed.unnumberedLive && last != null;
+                if (usable && !simulatedAd) tableAbsorb(lane, parsed, 'backup', 'backup ' + backup.playerType + ' ' + backup.url);
+                if (ad && parsed?.ok) {
                     lane.backupDelivered = true;
-                    if (parsed.hasAds || simulatedAd) {
-                        if (!streamInfo.LoggedBackupAdsByType) streamInfo.LoggedBackupAdsByType = new Set();
-                        streamInfo.LoggedBackupAdsByType.add(backup.playerType);
-                        if (!streamInfo.BackupSessionAdSince[backup.playerType]) streamInfo.BackupSessionAdSince[backup.playerType] = Date.now();
-                        vaftLog('[AD DEBUG] Live table: backup ' + backup.playerType + ' carries an ad too — next type');
-                        lane.backup = null;
-                        continue;
-                    }
-                    backup.misses = 0;
-                    delete streamInfo.BackupSessionAdSince[backup.playerType];
-                    lane.backupFirst = parsed.firstLive ? parsed.firstLive.n : null;
+                    if (!streamInfo.LoggedBackupAdsByType) streamInfo.LoggedBackupAdsByType = new Set();
+                    streamInfo.LoggedBackupAdsByType.add(backup.playerType);
+                    if (!streamInfo.BackupSessionAdSince[backup.playerType]) streamInfo.BackupSessionAdSince[backup.playerType] = Date.now();
+                    vaftLog('[AD DEBUG] Live table: backup ' + backup.playerType + ' carries an ad too — next type');
+                    lane.backup = null;
+                    continue;
+                }
+                if (usable && (backup.lastLive === null || last > backup.lastLive)) {
+                    backup.lastLive = last;
+                    backup.advancedAt = Date.now();
+                }
+                // A clean HTTP response alone is not evidence that video is arriving.
+                // At an opening ad there may be no reference number from the page yet.
+                const behind = lane.mainEdge === null || last < lane.mainEdge;
+                const stale = behind && Date.now() - backup.advancedAt >= 6000;
+                if (!usable || stale) {
+                    vaftLog('[AD DEBUG] Live table: ' + backup.playerType + (stale ? ' stalled' : ' unusable') + ' — next type');
+                    streamInfo.BackupEncodingsM3U8Cache[backup.playerType] = null;
+                    lane.backup = null;
+                    lane.backupFirst = null;
+                    if (streamInfo.ActiveBackupPlayerType === backup.playerType) streamInfo.ActiveBackupPlayerType = null;
+                    continue;
+                }
+                lane.backupDelivered = true;
+                delete streamInfo.BackupSessionAdSince[backup.playerType];
+                lane.backupFirst = parsed.firstLive.n;
+                if (lane.breakActive) {
                     streamInfo.ActiveBackupPlayerType = backup.playerType;
                     streamInfo.AllBackupsAdLaden = false;
                 }
@@ -2959,7 +3035,7 @@
         } catch (err) {
             vaftLog('[AD DEBUG] Live table: backup reading stopped: ' + err.message);
         } finally {
-            lane.backupPolling = false;
+            if (generation === lane.generation) lane.backupPolling = false;
         }
     }
     function tableBreakStarted(streamInfo, textStr, now) {
@@ -2986,6 +3062,17 @@
         for (const playerType of streamInfo.TableSpent || []) streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
         if (streamInfo.TableSpent) streamInfo.TableSpent.clear();
         streamInfo.TableWarmAt = 0;
+        streamInfo.RequestedAds.clear();
+        streamInfo.BackupOpening.clear();
+        // A quality abandoned during the break must not switch codecs on its next poll.
+        for (const other of Object.values(streamInfo.TableLanes)) {
+            if (other.breakActive) {
+                other.breakActive = false;
+                other.generation++;
+                other.backupPolling = false;
+                other.backup = null;
+            }
+        }
         streamInfo.BackupSessionAdSince = Object.create(null);
         vaftLog('[AD DEBUG] Live table: break over after ' + seconds + ' s; segments given from backups: ' + (streamInfo.TableBackupNumbers || 0) +
             ' (' + ([...(streamInfo.TableBackupTypesUsed || [])].join(', ') || 'none') + '), blank: ' + (streamInfo.TableBlankNumbers || 0));
@@ -2995,8 +3082,10 @@
             streamInfo.IsUsingModifiedM3U8 = false;
             streamInfo.LastPlayerReload = Date.now();
             vaftLog('[AD DEBUG] Live table: break over — the player is reloaded in its own codec');
-            postMessage({ key: 'ReloadPlayer', kind: 'early' });
-        } else if (NativeAdEnd && !streamInfo.TableBlankNumbers && streamInfo.TableBackupNumbers > 0) {
+            postMessage({ key: 'ReloadPlayer', kind: 'codec-restore' });
+        } else if (!NativeAdEnd) {
+            postMessage({ key: 'ReloadPlayer', kind: 'forced-ad-end' });
+        } else if (!streamInfo.TableBlankNumbers && streamInfo.TableBackupNumbers > 0) {
             // A break the backups carried whole ends with 38.3.0's check of the page ('post-ad', see doTwitchPlayerTask): a
             // player further behind live than a new one moves ahead in the video it has downloaded; a reload only past 7 s.
             // Without it, the player stayed 0.7 to 1.3 s further behind live than with 38.5.0 (the bench on Twitch, 9 Dec
@@ -3019,6 +3108,10 @@
         lane.lastMs = parsed.mediaSequence;
         return textStr.split(/\r?\n/).filter(line => !(line.startsWith('#EXT-X-DATERANGE') && /twitch-stitched-ad|twitch-ad-quartile/.test(line))).join('\n');
     }
+    function tableWaitingPlaylist(lane) {
+        return ['#EXTM3U', '#EXT-X-VERSION:' + (lane.version || 3), '#EXT-X-TARGETDURATION:' + (lane.targetDuration || 2),
+            '#EXT-X-MEDIA-SEQUENCE:' + (lane.lastMs ?? lane.mainMs ?? 0), ''].join('\n');
+    }
     async function serveLiveTable(url, textStr, realFetch, streamInfo) {
         const now = Date.now();
         // As processM3U8 does: the stream is alive (stale streams are dropped), and a reload the page asked is dated.
@@ -3029,7 +3122,17 @@
         }
         const parsed = tableParse(textStr);
         if (!parsed.ok) return textStr;
+        if (parsed.unnumberedLive) {
+            // Fall back before absorbing anything, even when the previous table still has video.
+            streamInfo.TableDisabled = true;
+            streamInfo.BackupOpening.clear();
+            streamInfo.TableLanes = null;
+            streamInfo.TableSpent?.clear();
+            vaftLog('Numérotation du direct absente, passage au moteur 38.5.0', 'warn');
+            return processM3U8(url, textStr, realFetch);
+        }
         const lane = tableLane(streamInfo, url);
+        if (lane.discSeq === null) lane.discSeq = parsed.discSeq;
         lane.mainSeenAt = now;
         if (parsed.targetDuration) lane.targetDuration = parsed.targetDuration;
         if (parsed.version) lane.version = parsed.version;
@@ -3059,9 +3162,15 @@
             AdSegmentCache.forEach((at, key, map) => { if (at < now - 120000) map.delete(key); });
         }
         const adMarked = parsed.hasAds || simulated;
-        const inBreak = simulated || tableInBreak(parsed);
+        // Old ad markers can disappear before the ad segments do. Require the same two
+        // live segments as a marked break before ending it (or a real end of stream).
+        const heldTail = lane.breakActive && !adMarked && !parsed.ended && parsed.hasAdSegment && parsed.liveAfterAds < 2;
+        const inBreak = simulated || tableInBreak(parsed) || heldTail;
         if (inBreak && !lane.breakActive) {
             lane.breakActive = true;
+            lane.generation++;
+            lane.tailGap = false;
+            lane.backupPolling = false;
             lane.backup = null;
             lane.backupFirst = null;
             lane.backupDelivered = false;
@@ -3074,7 +3183,10 @@
             for (const map of [lane.hints, lane.hintPick]) for (const k of map.keys()) if (lane.servedTo === null || k > lane.servedTo) map.delete(k);
         } else if (!inBreak && lane.breakActive) {
             lane.breakActive = false;
+            lane.justEndedWithAds = parsed.hasAdSegment;
             lane.breakEndedAt = now;
+            lane.tailGap = !!lane.backup && lane.servedTo !== null && parsed.lastLive !== null &&
+                parsed.lastLive.n - parsed.liveAfterAds + 1 > lane.servedTo + 1;
             // A player held on blank video up to the ad's end goes straight to the live stream's first segment after it: the
             // blank numbers before it leave the playlist (MEDIA-SEQUENCE raised), as 38.4.0's release does. Left in, Twitch's
             // player kept the frozen picture 4 s more (the bench on Twitch, 9 Dec 2026: the ad on every stream).
@@ -3089,10 +3201,12 @@
         const otherInBreak = Object.values(streamInfo.TableLanes).some(other => other !== lane && other.breakActive && now - other.mainSeenAt < 6000);
         if (inBreak && !streamInfo.IsShowingAd) tableBreakStarted(streamInfo, textStr, now);
         else if (!inBreak && streamInfo.IsShowingAd && !otherInBreak) tableBreakEnded(streamInfo, now);
-        if (!adMarked) {
-            reportUnmarkedAdSegments(textStr, streamInfo);// the missed-ad alarm
+        if (!parsed.hasAdSegment) lane.justEndedWithAds = false;
+        if (!adMarked && !heldTail) {
+            if (!lane.justEndedWithAds) reportUnmarkedAdSegments(textStr, streamInfo);// the missed-ad alarm
             tableWarm(streamInfo, realFetch);
         }
+        if (!lane.breakActive && !tableWantsBackup(lane, now)) lane.backup = null;
         if (tableWantsBackup(lane, now)) tablePollBackup(streamInfo, lane, realFetch);
         if (inBreak && !streamInfo.IsMidroll) {
             // Upstream: one ad segment of an opening ad fetched per playlist, as a player would.
@@ -3107,9 +3221,14 @@
         // At the start of a break, the backup's first playlist is waited for a little (the player has 1 to 3 s of video
         // left): 1.5 s, or 3 s with nothing to give at all (an opening ad).
         if (inBreak && !lane.backupDelivered) {
+            const generation = lane.generation;
             const limit = Date.now() + (lane.top === null ? 3000 : 1500);
             while (Date.now() < limit && lane.backupPolling && !lane.backupDelivered) {
                 await new Promise(resolve => setTimeout(resolve, 100));
+                // A concurrent poll may have ended this break, retired the stream or changed engines.
+                if (streamInfo.Retired || streamInfo.TableDisabled || !lane.breakActive || generation !== lane.generation) {
+                    return lane.lastText || tableWaitingPlaylist(lane);
+                }
             }
         }
         // Blank video only once no backup can give the next numbers: every type carries an ad, none is being looked for,
@@ -3119,20 +3238,22 @@
         if (allowBlank && tableMoveToAvc(streamInfo, lane, 'blank video')) allowBlank = false;
         const out = tableServe(streamInfo, lane, t, allowBlank);
         if (!out) {
-            if (!parsed.firstLive && !parsed.hasAdSegment && parsed.segments > 0 && !adMarked) {
-                // Segments, no ad and no live number at all: a format without Twitch's numbering. The table cannot work.
-                streamInfo.TableDisabled = true;
-                vaftLog('[AD DEBUG] Live table: this stream has no live numbers — the 38.5.0 engine takes over', 'warn');
-                return processM3U8(url, textStr, realFetch);
-            }
             let text = lane.lastText || textStr;
-            if ((parsed.hasAdSegment || inBreak) && !tableMoveToAvc(streamInfo, lane, 'an ad with nothing to replace it')) {
+            const waitForCodec = (parsed.hasAdSegment || inBreak) && tableMoveToAvc(streamInfo, lane, 'an ad with nothing to replace it');
+            if (waitForCodec && !lane.lastText) {
+                // At a cold start no safe previous window exists. Keep polling, without ad URLs or ad init data.
+                text = tableWaitingPlaylist(lane);
+            } else if ((parsed.hasAdSegment || inBreak) && !waitForCodec) {
                 const raw = tableStripped(lane, textStr, parsed);
                 if (raw !== null) text = raw;
                 if (inBreak) tableLogBlank(streamInfo);
             }
             postMessage({ key: 'UpdateAdBlockBanner', isMidroll: streamInfo.IsMidroll, hasAds: streamInfo.IsShowingAd, isStrippingAdSegments: inBreak, numStrippedAdSegments: 0, activeBackupPlayerType: null, allBackupsAdLaden: !!streamInfo.AllBackupsAdLaden });
             return text;
+        }
+        if (!lane.breakActive && lane.tailGap && lane.servedTo >= lane.mainEdge) {
+            lane.tailGap = false;
+            lane.backup = null;
         }
         if (out.used.newBackup > 0) {
             streamInfo.TableBackupNumbers = (streamInfo.TableBackupNumbers || 0) + out.used.newBackup;
@@ -3147,6 +3268,8 @@
             streamInfo.TableBlankNumbers = (streamInfo.TableBlankNumbers || 0) + out.used.newBlank;
             if (inBreak) tableLogBlank(streamInfo);
         }
+        // Keep the opt-out and the deduplicated slot log working after the first break too.
+        if (parsed.slots.length) out.text = out.text.replace('#EXTM3U\n', () => '#EXTM3U\n' + parsed.slots.join('\n') + '\n');
         lane.lastText = out.text;
         if (lane.breakActive || t - lane.breakEndedAt < 40000) {
             vaftLog('[AD DEBUG] Live table ' + url.split('?')[0].slice(-18) + (inBreak ? ' break' : ' after') + ': ' + out.lo + '..' + out.hi +
@@ -3262,7 +3385,7 @@
     // token. Nothing when Twitch's token says this viewer gets no ad here (ViewerAdFree). A break that starts meanwhile
     // owns the cache: the check stops.
     async function keepBackupsReady(streamInfo, realFetch) {
-        if (LiveTable) return;// MATTEO12SA 39.0.0: the table keeps its backups ready itself (tableWarm), never reading their playlist
+        if (LiveTable && !streamInfo.TableDisabled) return;// MATTEO12SA 39.0.0: the table keeps its backups ready itself (tableWarm), never reading their playlist
         if (!WarmBackupTypes || !WarmBackupTypes.length || streamInfo.ViewerAdFree || streamInfo.IsShowingAd || streamInfo.WarmBackupBusy) return;
         if (Date.now() - streamInfo.WarmBackupCheckedAt < WarmBackupCheckMs) return;
         streamInfo.WarmBackupBusy = true;
@@ -3352,33 +3475,6 @@
         });
     }
     let playerForMonitoringBuffering = null;
-    let driftCatchUpInterval = null;
-    let driftCatchUpTimeout = null;
-    function startDriftCorrection(videoElement) {
-        if (DriftCorrectionRate <= 1) return;
-        if (driftCatchUpInterval) { clearInterval(driftCatchUpInterval); driftCatchUpInterval = null; }
-        if (driftCatchUpTimeout) { clearTimeout(driftCatchUpTimeout); driftCatchUpTimeout = null; }
-        videoElement.playbackRate = DriftCorrectionRate;
-        vaftLog('[AD DEBUG] Drift correction: catching up at ' + DriftCorrectionRate + 'x');
-        driftCatchUpInterval = setInterval(() => {
-            try {
-                const vid = getPlayerVideoElement();
-                if (vid && vid.buffered.length > 0) {
-                    if (vid.buffered.end(vid.buffered.length - 1) - vid.currentTime <= 1) {
-                        vid.playbackRate = 1.0;
-                        vaftLog('[AD DEBUG] Drift correction complete — resumed normal playback speed');
-                        clearInterval(driftCatchUpInterval); driftCatchUpInterval = null;
-                        if (driftCatchUpTimeout) { clearTimeout(driftCatchUpTimeout); driftCatchUpTimeout = null; }
-                    }
-                }
-            } catch { clearInterval(driftCatchUpInterval); driftCatchUpInterval = null; }
-        }, 500);
-        driftCatchUpTimeout = setTimeout(() => {
-            try { videoElement.playbackRate = 1.0; } catch {}
-            if (driftCatchUpInterval) { clearInterval(driftCatchUpInterval); driftCatchUpInterval = null; }
-            driftCatchUpTimeout = null;
-        }, 30000);
-    }
     // MATTEO12SA: limits of the 'untracked-ads' reloads a worker asks for (see planUntrackedAdReload), kept on the page:
     // a reload can bring a new worker, whose own state starts again, so a stream the engine can never register would
     // otherwise reload the player every few seconds for the whole ad. One reload per 30 s and two per 10 minutes, then
@@ -3608,6 +3704,17 @@
                 checkUnhookedPlayerWorker(playerAndState.player, playerAndState.state.props?.content?.type === 'live');// MATTEO12SA
                 checkDeadPlayer(playerAndState.player, playerAndState.state.props?.content?.type === 'live');// MATTEO12SA
                 const video = playerAndState.player.getHTMLVideoElement?.();
+                // A35: a backup can freeze just before a hole even with several seconds buffered past it.
+                const gap = playerBufferState.adGap;
+                if (playerBufferState.inAdBreak && playerBufferState.isLive && video && video.readyState < 3 &&
+                    !video.paused && !video.ended && !playerBufferState.userPauseIntent && !isOfflineNow() && video.buffered.length > 1) {
+                    if (!gap || gap.video !== video || gap.time !== video.currentTime) {
+                        playerBufferState.adGap = { video, time: video.currentTime, since: Date.now() };
+                    } else if (Date.now() - gap.since >= 4000) {
+                        gap.since = Date.now();
+                        if (jumpPastHole(playerAndState.player)) playerBufferState.adStallStartAt = 0;
+                    }
+                } else playerBufferState.adGap = null;
                 if (video && !video.__tasIntentHooked) {
                     video.__tasIntentHooked = true;
                     video.addEventListener('pause', () => {
@@ -3719,7 +3826,9 @@
                             (position != 0 || bufferedPosition != 0 || bufferDuration != 0)
                         ) {
                             playerBufferState.numSame++;
-                            if (playerBufferState.numSame == PlayerBufferingSameStateCount) {
+                            // 39.1.0, approach of ryanbr 68.5.125 (MIT): use elapsed time too.
+                            if (playerBufferState.numSame === 1) playerBufferState.frozenSince = Date.now();
+                            if (playerBufferState.numSame >= PlayerBufferingSameStateCount && Date.now() - playerBufferState.frozenSince >= 4000) {
                                 playerBufferState.fixAttempts++;
                                 // Cap: at most ONE reload per recovery window. After reloading once,
                                 // stay on pause/play until playback recovers. Prevents reload cascades.
@@ -3727,25 +3836,16 @@
                                 const escalateToReload = wouldEscalate && (DisableReloadCap || !playerBufferState.recoveryReloadUsed);
                                 const reloadCapNote = wouldEscalate && !escalateToReload ? ' (reload cap reached, pause/play only — set twitchAdSolutions_disableReloadCap=true to bypass)' : (escalateToReload ? ' (escalating to reload)' : '');
                                 vaftLog('Attempt to fix buffering position:' + playerBufferState.position + ' bufferedPosition:' + playerBufferState.bufferedPosition + ' bufferDuration:' + playerBufferState.bufferDuration + reloadCapNote);
-                                // Seek past buffer gap instead of stalling + drift to recover
+                                // One remedy at a time: after a successful seek, allow playback to resume.
                                 const video = player.getHTMLVideoElement?.();
-                                if (video && video.buffered.length > 1) {
-                                    for (let bi = 0; bi < video.buffered.length; bi++) {
-                                        if (video.buffered.start(bi) > video.currentTime + 0.5) {
-                                            vaftLog('[AD DEBUG] Seeking past ' + (video.buffered.start(bi) - video.currentTime).toFixed(1) + 's buffer gap');
-                                            video.currentTime = video.buffered.start(bi);
-                                            startDriftCorrection(video);
-                                            break;
-                                        }
-                                    }
-                                }
+                                const jumped = jumpPastHole(player);
                                 if (video) {
                                     vaftLog('[AD DEBUG] Video state: readyState=' + video.readyState + ' networkState=' + video.networkState + ' buffered=' + (video.buffered.length > 0 ? video.buffered.end(video.buffered.length - 1).toFixed(1) : 0) + ' currentTime=' + video.currentTime.toFixed(1) + ' paused=' + video.paused);
                                 }
-                                doTwitchPlayerTask(!escalateToReload, escalateToReload);
+                                if (!jumped) doTwitchPlayerTask(!escalateToReload, escalateToReload);
                                 playerBufferState.lastFixTime = Date.now();
                                 playerBufferState.numSame = 0;
-                                if (escalateToReload) {
+                                if (!jumped && escalateToReload) {
                                     playerBufferState.fixAttempts = 0;
                                     playerBufferState.recoveryReloadUsed = true;
                                 }
@@ -3755,25 +3855,6 @@
                             playerBufferState.fixAttempts = 0;
                             playerBufferState.recoveryReloadUsed = false;
                         }
-                        // Detect position jump (native gap recovery) — drift to catch up.
-                        // Skip during ad breaks and 10s after: backup stream switching causes buffer gaps that trigger false jumps.
-                        // Rate-limit to once per 30s: field-observed on warn that Twitch's player.core.state.position
-                        // jumps ~60s every ~12s on reload-heavy channels (likely batch updates from m3u8 manifest
-                        // refreshes / program-date-time sync points, not real drift). Our 1.1x videoElement.playbackRate
-                        // doesn't affect state.position anyway, so re-firing every 12s is useless log spam — the catch-up
-                        // operates on currentTime which is already at live edge. Rate-limit collapses the spam to a
-                        // single drift attempt per 30s window, leaving real-drift paths (buffer-gap seek, post-reload)
-                        // unaffected since they call startDriftCorrection() directly without going through this detector.
-                        // MATTEO12SA: the time elapsed since the previous sample is not a jump. A hidden tab runs this
-                        // monitor up to once a minute, and a minute of normal playback used to start the 1.1x catch-up
-                        // (same fix as xBandaku/TwitchAdSolutions 68.5.47).
-                        const positionGain = position - playerBufferState.position - (playerBufferState.positionSampledAt ? (Date.now() - playerBufferState.positionSampledAt) / 1000 : 0);
-                        if (playerBufferState.position > 0 && positionGain > 5 && !playerBufferState.inAdBreak && (!playerBufferState.lastBackupSwitchAt || Date.now() - playerBufferState.lastBackupSwitchAt >= 10000) && (!playerBufferState.lastDriftStartedAt || Date.now() - playerBufferState.lastDriftStartedAt >= 30000)) {
-                            vaftLog('[AD DEBUG] Position jumped ' + positionGain.toFixed(1) + 's — starting drift correction');
-                            startDriftCorrection(player.getHTMLVideoElement?.());
-                            playerBufferState.lastDriftStartedAt = Date.now();
-                        }
-                        playerBufferState.positionSampledAt = Date.now();// MATTEO12SA
                         playerBufferState.position = position;
                         playerBufferState.videoCurrentTime = videoCurrentTime;
                         playerBufferState.bufferedPosition = bufferedPosition;
@@ -3864,7 +3945,7 @@
                                         if (wedgeReload) {
                                             playerBufferState.wedgeEvalsRemaining = 0;
                                             if (!recentReload) {
-                                                doTwitchPlayerTask(false, true, 'early');
+                                                doTwitchPlayerTask(false, true, 'early', false, false, 'image figée après la pub');
                                             } else {
                                                 vaftLog('[AD DEBUG] Post-break wedge reload SUPPRESSED — a reload fired <15s ago; relying on it');
                                             }
@@ -3916,7 +3997,7 @@
                             playerBufferState.lastAdStallReloadAt = Date.now();
                             playerBufferState.adStallStartAt = 0;
                             // Hard reload: a stuck media player needs its MediaSource rebuilt, not just an m3u8 refetch.
-                            doTwitchPlayerTask(false, true, 'early');
+                            doTwitchPlayerTask(false, true, 'early', false, false, 'chargement bloqué pendant la pub');
                         }
                     } else if (!isStalled) {
                         playerBufferState.adStallStartAt = 0;
@@ -3995,7 +4076,7 @@
         const sdaElements = document.querySelectorAll('[data-test-selector="sda-wrapper"]');
         for (let i = 0; i < sdaElements.length; i++) {
             if (!sdaElements[i].dataset.tasHidden) {
-                sdaElements[i].dataset.tasHidden = '';
+                sdaElements[i].dataset.tasHidden = '1';
                 sdaElements[i].style.setProperty('display', 'none', 'important');
                 if (!loggedSdaHide) {
                     loggedSdaHide = true;
@@ -4221,7 +4302,7 @@
     // Pause/play or fully reload the Twitch player, preserving quality/volume settings
     // MATTEO12SA 38.4.0: afterHoleJump: the end-of-break check made again 3 s after a move past a hole, which moves no more.
     // keepPlace: the end of a break whose live playlist was released after blank video: no move ahead (see releaseReturn).
-    function doTwitchPlayerTask(isPausePlay, isReload, reloadKind, afterHoleJump, keepPlace) {
+    function doTwitchPlayerTask(isPausePlay, isReload, reloadKind, afterHoleJump, keepPlace, reason) {
         if (isReload && skipRepairOffline()) return;// MATTEO12SA 38.2.0
         const playerAndState = getPlayerAndState();
         if (!playerAndState) {
@@ -4260,16 +4341,33 @@
         }
         playerBufferState.lastFixTime = Date.now();
         playerBufferState.numSame = 0;
+        const path = location.pathname;
+        const inputAt = playerBufferState.lastUserInputAt;
+        const samePage = () => path === location.pathname && inputAt === playerBufferState.lastUserInputAt;
         if (isPausePlay) {
+            // Inspired by ryanbr 68.5.129 (MIT). Only retry our own failed nudge on the same live player.
+            const video = player.getHTMLVideoElement?.();
+            const attempt = playerBufferState.weJustPaused = Date.now();
             player.pause();
-            player.play()?.catch?.(() => {});
-            playerBufferState.weJustPaused = Date.now();
+            try { player.play()?.catch?.(() => {}); } catch {}
+            setTimeout(() => {
+                if (!samePage() || attempt !== playerBufferState.weJustPaused || playerBufferState.userPausedByInput ||
+                    playerBufferState.userPauseIntent || !video?.isConnected || !video.paused || video.ended ||
+                    document.pictureInPictureElement || isPageHidden() || isOfflineNow()) return;
+                const current = getPlayerAndState();
+                if (current?.player !== player || current.state?.props?.content?.type !== 'live' ||
+                    player.getHTMLVideoElement?.() !== video || Date.now() - (playerBufferState.lastNudgeRecovery || 0) < 300000) return;
+                playerBufferState.lastNudgeRecovery = Date.now();
+                doTwitchPlayerTask(false, true, 'error-recovery', false, false, 'reprise automatique échouée');
+            }, 6000);
             return;
         }
         // MATTEO12SA: a recovery reload is wanted even when playback looks fine ('untracked-ads': it plays a playlist the
         // engine does not filter, and a new instance asks for the master again through the engine).
-        const isRecoveryReload = reloadKind === 'worker-recovery' || reloadKind === 'error-recovery' || reloadKind === 'untracked-ads';
-        if (isReload && !isRecoveryReload) {
+        const isRecoveryReload = reloadKind === 'worker-recovery' || reloadKind === 'error-recovery' || reloadKind === 'untracked-ads' ||
+            reloadKind === 'codec-restore' || reloadKind === 'forced-ad-end';
+        // The AVC master belongs to this worker. Recreate the source on the same player to keep it.
+        if (isReload && !isRecoveryReload && reloadKind !== 'codec-avc') {
             // Skip reload if the player is already healthy — avoids disrupting smooth playback.
             // But if we're way behind live edge (e.g. after a long ad break), proceed with reload to reset latency.
             const video = player.getHTMLVideoElement?.();
@@ -4331,8 +4429,10 @@
                     } catch (e) {}
                 }
                 if (!latencyKnown) {
+                    if (reloadKind === 'post-ad') reason = 'retard inconnu après la pub';
                     vaftLog('[AD DEBUG] Latency unknown (seekable unavailable) — proceeding with reload');
                 } else if (latencySec > 7) {
+                    if (reloadKind === 'post-ad') reason = 'retard de ' + latencySec.toFixed(1) + ' s après la pub';
                     vaftLog('[AD DEBUG] Player playing but ' + latencySec.toFixed(1) + 's behind live — proceeding with reload to reset latency');
                 } else {
                     vaftLog('[AD DEBUG] Skipping reload — player healthy (readyState=' + video.readyState + ', playing, latency=' + latencySec.toFixed(1) + 's)');
@@ -4348,13 +4448,14 @@
         if (reloadKind === 'post-ad' && !afterHoleJump && jumpPastHole(player)) {
             const reloadAt0 = playerBufferState.lastReloadAt;
             setTimeout(() => {
-                if (playerBufferState.lastReloadAt !== reloadAt0 || playerBufferState.inAdBreak) return;
+                if (!samePage() || getPlayerAndState()?.player !== player || playerBufferState.lastReloadAt !== reloadAt0 || playerBufferState.inAdBreak) return;
                 doTwitchPlayerTask(false, true, 'post-ad', true, keepPlace);
             }, 3000);
             return;
         }
         // MATTEO12SA 38.3.0: an end of break the player cannot take as it is (too far behind live, loading, delay
         // unknown) gets the reload of 38.2.0: a new instance with a new token.
+        if (reloadKind === 'post-ad' && !reason) reason = 'lecture bloquée après la pub';
         if (reloadKind === 'post-ad') reloadKind = 'early';
         // MATTEO12SA 38.3.0: checked after the healthy player above (it was before), so that a player in picture in
         // picture that needs nothing at the end of a break gets nothing, instead of a pause and play.
@@ -4397,8 +4498,16 @@
                     localStorage.setItem(lsKeyQuality, JSON.stringify({default:player.core.state.quality.group}));
                 }
             } catch {}
+            const savedSettings = new Map([[lsKeyQuality, currentQualityLS], [lsKeyMuted, currentMutedLS],
+                [lsKeyVolume, currentVolumeLS], [lsKeyLowLatency, currentLowLatencyLS], [lsKeyPersistence, currentPersistenceLS]]);
+            const beforeReload = new Map();
+            try { for (const key of savedSettings.keys()) beforeReload.set(key, localStorage.getItem(key)); } catch {}
             playerBufferState.lastReloadAt = Date.now();
             playerBufferState.lastReloadPath = location.pathname;// MATTEO12SA
+            const reloadId = playerBufferState.reloadId = (playerBufferState.reloadId || 0) + 1;
+            const channel = playerBufferState.channelName;
+            const stillCurrent = () => reloadId === playerBufferState.reloadId && samePage() &&
+                (!channel || channel === playerBufferState.channelName) && !playerBufferState.userPausedByInput;
             playerBufferState.adStallStartAt = 0;// clear stale stall timer so post-reload readyState=0 isn't attributed to pre-reload stall
             playerBufferState.userPauseIntent = false;
             playerBufferState.userPausedByInput = false;// MATTEO12SA: the new <video> may never fire 'play' on the old flag
@@ -4419,7 +4528,16 @@
                 vaftLog('[AD DEBUG] iOS/iPadOS: downgrading hard reload to soft — keeps media element user-gesture-blessed (avoids black-screen + play-icon stall); access-token refresh is retained, so Source quality can still be restored. Opt-out: twitchAdSolutions_iosSoftReload=false');
             }
             vaftLog('[AD DEBUG] Reloading Twitch player' + (hardReload ? ' (hard)' : ' (soft)'));
-            vaftLog('Rechargement du lecteur', 'info');
+            const why = reason || ({
+                'codec-avc': 'passage en AVC pendant la pub',
+                'codec-restore': 'retour au format vidéo initial',
+                'forced-ad-end': 'fin de pub, rechargement demandé par le réglage',
+                'worker-recovery': 'blocage absent du lecteur',
+                'error-recovery': 'lecteur en erreur',
+                'untracked-ads': 'pub sur un flux non suivi',
+                'early': 'récupération du lecteur après une pub'
+            })[reloadKind] || 'lecture bloquée';
+            vaftLog('Rechargement du lecteur (' + why + ', ' + (hardReload ? 'complet' : 'léger') + ')', 'info');
             // Pre-mute through hard reload to hide the MediaSource-teardown audio click.
             // New MSE initialization crosses a discontinuity boundary that produces an
             // audible pop on first frames. Restored on `canplay` (audio decodable) with a
@@ -4464,6 +4582,7 @@
                             document.removeEventListener('canplay', listener, true);
                             document.removeEventListener('playing', listener, true);
                             document.removeEventListener('loadeddata', listener, true);
+                            if (!stillCurrent()) return;
                             try {
                                 const cur = getPlayerVideoElement();
                                 if (cur && !playerBufferState.userMuteIntent) {// MATTEO12SA: not if the user muted meanwhile
@@ -4485,7 +4604,7 @@
                             } catch {}
                         };
                         const listener = (e) => {
-                            if (e.target && e.target.tagName === 'VIDEO') restore();
+                            if (e.target && e.target === getPlayerVideoElement()) restore();
                         };
                         document.addEventListener('canplay', listener, true);
                         document.addEventListener('playing', listener, true);
@@ -4501,6 +4620,7 @@
                         setTimeout(() => {
                             try {
                                 const cur = getPlayerVideoElement();
+                                if (!stillCurrent()) return;
                                 if (cur && cur.muted) {
                                     if (playerBufferState.userMuteIntent) {// MATTEO12SA: the user muted it, possibly after the reload started
                                         vaftLog('[AD DEBUG] Hard reload backstop SKIPPED — muted by the user');
@@ -4545,46 +4665,31 @@
             {
                 setTimeout(() => {
                     try {
-                        if (currentQualityLS) {
-                            localStorage.setItem(lsKeyQuality, currentQualityLS);
-                        }
-                        if (currentMutedLS) {
-                            localStorage.setItem(lsKeyMuted, currentMutedLS);
-                        }
-                        if (currentVolumeLS) {
-                            localStorage.setItem(lsKeyVolume, currentVolumeLS);
-                        }
-                        if (currentLowLatencyLS !== null) {
-                            localStorage.setItem(lsKeyLowLatency, currentLowLatencyLS);
-                        }
-                        if (currentPersistenceLS !== null) {
-                            localStorage.setItem(lsKeyPersistence, currentPersistenceLS);
+                        if (!stillCurrent()) return;
+                        // Restore only if storage still contains the value we wrote before setSrc.
+                        // A newer selection (or a removal) by the viewer always takes precedence.
+                        for (const [key, value] of savedSettings) {
+                            if (value !== null && localStorage.getItem(key) === beforeReload.get(key) && value !== beforeReload.get(key)) {
+                                localStorage.setItem(key, value);
+                            }
                         }
                         const playerVideo = getPlayerVideoElement();// MATTEO12SA: the player's own video; the first <video> of the page can be a hidden ad
                         // Respect user's mute intent: only force-unmute if LS didn't say mute.
                         // Twitch writes video-muted as '{"default":true}' when user muted via UI;
                         // Chrome autoplay policy can mute even if user didn't (no LS signal).
-                        const userIntendedMute = currentMutedLS && currentMutedLS.includes('"default":true');
+                        const userIntendedMute = localStorage.getItem(lsKeyMuted)?.includes('"default":true');
                         if (playerVideo && playerVideo.muted && !userIntendedMute && !playerBufferState.userMuteIntent) {// MATTEO12SA: and not muted by the user
                             setMutedByScript(playerVideo, false);// MATTEO12SA: stamped, so trackUserInput does not take it for the user's
                         }
-                        // Correct live drift after reload.
-                        // For hard reload with large drift (>5s), hard-seek to live edge to flush
-                        // any A/V timestamp desync from strip+BLANK_MP4+recovery activity. Drift
-                        // correction at 1.1x would take minutes to catch up 30-60s of drift.
-                        // For soft reload or small drift, use existing gradual catch-up.
-                        // MATTEO12SA: on a VOD the end of the buffer is not a live edge, so the correction below is for live content only.
+                        // Only a large drift on the same live player warrants a seek. Never change playbackRate.
                         const reloadedContentType = getPlayerAndState()?.state?.props?.content?.type;
                         const isKnownNotLive = reloadedContentType !== undefined && reloadedContentType !== 'live';
-                        if (playerVideo && !isKnownNotLive && playerVideo.buffered.length > 0 && playerVideo.readyState >= 3) {
+                        if (playerVideo && !playerVideo.paused && !isKnownNotLive && playerVideo.buffered.length > 0 && playerVideo.readyState >= 3) {
                             const liveEdge = playerVideo.buffered.end(playerVideo.buffered.length - 1);
                             const drift = liveEdge - playerVideo.currentTime;
                             if (hardReload && drift > 5 && Number.isFinite(liveEdge) && liveEdge < 3600) {
                                 vaftLog('[AD DEBUG] Post-hard-reload seek to live — ' + drift.toFixed(1) + 's behind, jumping to live edge to flush A/V drift');
                                 playerVideo.currentTime = liveEdge;
-                            } else if (drift > 2) {
-                                vaftLog('[AD DEBUG] Post-reload live drift correction: ' + drift.toFixed(1) + 's behind');
-                                startDriftCorrection(playerVideo);
                             }
                         }
                     } catch {}
@@ -4594,9 +4699,11 @@
         }
     }
     function postTwitchWorkerMessage(key, value) {
-        twitchWorkers.forEach((worker) => {
-            worker.postMessage({key: key, value: value});
-        });
+        for (const ref of twitchWorkers) {
+            const worker = ref.deref();
+            if (!worker) twitchWorkers.delete(ref);
+            else worker.postMessage({ key, value });
+        }
     }
     async function handleWorkerFetchRequest(fetchRequest) {
         // 5s AbortController timeout. The worker uses this path for GQL requests
@@ -4648,17 +4755,35 @@
         const isTwitchGqlUrl = href => {
             try { return new URL(href, location.href).origin === 'https://gql.twitch.tv'; } catch { return false; }
         };
+        // Keep batched replies in order. Never blank an unrelated operation in the same request.
+        const rewriteToken = text => {
+            if (typeof text !== 'string' || !text.includes('PlaybackAccessToken')) return text;
+            let data;
+            try { data = JSON.parse(text); } catch { return text; }
+            const operations = Array.isArray(data) ? data : [data];
+            let changed = false;
+            for (const op of operations) {
+                if (op?.operationName !== 'PlaybackAccessToken' || !op.variables?.playerType) continue;
+                if (op.variables.playerType === 'picture-by-picture') {
+                    if (operations.length === 1) return '';
+                    continue;
+                }
+                if (ForceAccessTokenPlayerType && op.variables.playerType !== ForceAccessTokenPlayerType) {
+                    op.variables.playerType = ForceAccessTokenPlayerType;
+                    changed = true;
+                }
+            }
+            return changed ? JSON.stringify(data) : text;
+        };
         window.fetch = maskAsNative(function(url, init) {
-            // MATTEO12SA 38.2.0: the address as a string or a URL object, the headers as a plain object or a Headers object.
-            const href = typeof url === 'string' ? url : (url instanceof URL ? url.href : '');
-            if (href) {
-                if (href.includes('gql') && isTwitchGqlUrl(href) && init && init.headers) {// MATTEO12SA: a call without headers has nothing to read or rewrite
-                    const headers = init.headers;
-                    const get = headers instanceof Headers ? name => headers.get(name) : name => headers[name];
-                    const header = name => {
-                        const value = get(name);
-                        return typeof value === 'string' ? value : undefined;
-                    };
+            const request = typeof Request === 'function' && url instanceof Request;
+            const href = typeof url === 'string' ? url : request ? url.url : url instanceof URL ? url.href : '';
+            if (href && isTwitchGqlUrl(href)) {
+                const inputHeaders = init?.headers ?? (request ? url.headers : null);
+                if (inputHeaders) {
+                    let headers;
+                    try { headers = new Headers(inputHeaders); } catch { return realFetch.apply(this, arguments); }
+                    const header = name => headers.get(name) ?? undefined;
                     const deviceId = header('X-Device-Id') ?? header('Device-ID');
                     if (typeof deviceId === 'string' && GQLDeviceID != deviceId) {
                         GQLDeviceID = deviceId;
@@ -4682,32 +4807,17 @@
                         hasLoggedHeaders = true;
                         vaftLog('[AD DEBUG] GQL headers captured — DeviceId: ' + (GQLDeviceID ? 'yes' : 'no') + ', Auth: ' + (AuthorizationHeader ? 'yes' : 'no') + ', Integrity: ' + (ClientIntegrityHeader ? 'yes' : 'no'));
                     }
-                    // Get rid of mini player above chat - TODO: Reject this locally instead of having server reject it
-                    if (init && typeof init.body === 'string' && init.body.includes('PlaybackAccessToken') && init.body.includes('picture-by-picture')) {
-                        init.body = '';
-                    }
-                    if (ForceAccessTokenPlayerType && typeof init.body === 'string' && init.body.includes('PlaybackAccessToken')) {
-                        let replacedPlayerType = '';
-                        let newBody = null;
-                        try { newBody = JSON.parse(init.body); } catch {}// MATTEO12SA 38.1.1: a body that is not JSON goes out as it is (xBandaku 68.5.42)
-                        if (Array.isArray(newBody)) {
-                            for (let i = 0; i < newBody.length; i++) {
-                                if (newBody[i]?.variables?.playerType && newBody[i]?.variables?.playerType !== ForceAccessTokenPlayerType) {
-                                    replacedPlayerType = newBody[i].variables.playerType;
-                                    newBody[i].variables.playerType = ForceAccessTokenPlayerType;
-                                }
-                            }
-                        } else {
-                            if (newBody?.variables?.playerType && newBody?.variables?.playerType !== ForceAccessTokenPlayerType) {
-                                replacedPlayerType = newBody.variables.playerType;
-                                newBody.variables.playerType = ForceAccessTokenPlayerType;
-                            }
-                        }
-                        if (replacedPlayerType) {
-                            vaftLog(`[AD DEBUG] Replaced '${replacedPlayerType}' player type with '${ForceAccessTokenPlayerType}' player type`);
-                            init.body = JSON.stringify(newBody);
-                        }
-                    }
+                }
+                if (typeof init?.body === 'string') {
+                    const body = rewriteToken(init.body);
+                    if (body !== init.body) return realFetch.call(this, url, { ...init, body });
+                } else if (request && init?.body == null && url.body && !url.bodyUsed && (init?.method || url.method).toUpperCase() === 'POST') {
+                    let copy;
+                    try { copy = url.clone(); } catch { return realFetch.apply(this, arguments); }
+                    return copy.text().then(text => {
+                        const body = rewriteToken(text);
+                        return realFetch.call(this, url, body === text ? init : { ...init, body });
+                    }, () => realFetch.call(this, url, init));
                 }
             }
             return realFetch.apply(this, arguments);
@@ -4826,10 +4936,6 @@
         const lsDisableReloadCap = localStorage.getItem('twitchAdSolutions_disableReloadCap');
         if (lsDisableReloadCap !== null) {
             DisableReloadCap = lsDisableReloadCap === 'true';
-        }
-        const lsDriftRate = parseFloat(localStorage.getItem('twitchAdSolutions_driftCorrectionRate'));
-        if (!isNaN(lsDriftRate) && lsDriftRate >= 0) {
-            DriftCorrectionRate = lsDriftRate;
         }
         const lsEarlyReload = parseInt(localStorage.getItem('twitchAdSolutions_earlyReloadPollThreshold'));
         if (!isNaN(lsEarlyReload) && lsEarlyReload >= 0) {

@@ -1,5 +1,26 @@
 # Journal des versions
 
+## 39.1.0 — 12 décembre 2026
+
+### Directs
+
+- Un secours vide, illisible, expiré, terminé ou en erreur réseau cède sa place au suivant. Une playlist en retard qui reste figée six secondes est écartée, y compris au démarrage sans numéro de référence. Le cas du secours vide a aussi été signalé chez [xBandaku](https://github.com/xBandaku/TwitchAdSolutions/issues/90).
+- Le script partage une ouverture de secours déjà en cours pour la même chaîne et le même type de lecteur. À format compatible, il privilégie la résolution la plus proche, puis la fréquence d’images.
+- Si Twitch cesse de numéroter les morceaux du direct, la session revient au moteur 38.5.0 avant d’enregistrer ces morceaux comme des pubs. Les décalages de numérotation restent propres à chaque qualité. Les changements de données d’initialisation vidéo (`EXT-X-MAP`) comptent dans les discontinuités.
+- La disparition du marqueur de pub ne suffit plus à terminer une coupure si des morceaux publicitaires restent en fin de liste. Le retour est confirmé après deux morceaux de direct dans ce cas.
+- Quand le direct reprend sans trou, le script cesse de lire le secours. S’il manque des morceaux, seul le secours déjà ouvert peut encore aider. Le lecteur attend au plus quatre secondes pour un même trou. Une ancienne réponse ne doit plus relancer le changement de format après la coupure.
+- En HEVC ou AV1, le script évite de donner une vidéo vide en AVC au décodeur d’origine. S’il doit passer en AVC, il recharge la source sur le même lecteur pour conserver la liste modifiée. Au retour, il demande le rétablissement du format initial. Le comportement sur un vrai lecteur 1440p reste à vérifier.
+- Les réglages `matteo12sa_nativeAdEnd` et `matteo12sa_blockShrinkAds` s’appliquent aussi après l’activation de la table. Le moteur précédent reste disponible avec `matteo12sa_liveTable` réglé sur `false`.
+
+### Lecteur et requêtes
+
+- Le lecteur peut franchir un trou dans la vidéo déjà chargée pendant une pub. Le contrôle des blocages attend quatre secondes avant la tentative de pause et reprise. Si cette reprise automatique échoue, un contrôle six secondes plus tard peut relancer le même lecteur, au plus une fois en cinq minutes. Idées adaptées de [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) 68.5.125 et 68.5.129 (MIT).
+- Les actions retardées vérifient que le spectateur est encore sur la même chaîne. La console indique le motif et le type de rechargement. Le script ne tente plus d’accélérer la vidéo à 1,1× pour rattraper le direct.
+- Le lecteur accepte une adresse de Worker classique de type `URL` pour les blobs Twitch de la page. Les listes vidéo peuvent être demandées avec des paramètres, un objet `URL` ou une `Request`. En cas d’erreur réseau sur une ancienne adresse, le script peut utiliser la nouvelle liste déjà reçue.
+- Le filtre GraphQL gère aussi les `Request` et les en-têtes écrits en minuscules. Dans un lot, il modifie uniquement les opérations de lecture concernées. Les anciennes sessions et leurs adresses audio sont retirées ensemble.
+
+Les essais sont décrits dans [Validation et contribution](checks/README.md). Les mesures des versions précédentes sur Twitch restent historiques.
+
 ## 39.0.0 — 9 décembre 2026
 
 Deux changements : un nouveau moteur pour les pubs des directs, la table des numéros, et le « zéro 360p », préparé comme 38.5.0 et publié ici pour la première fois. L'idée de la table vient de [scamorza/TwitchAdBlock](https://github.com/scamorza/TwitchAdBlock) 2.3.0 (licence MIT : l'idée est reprise, pas le code).

@@ -1,5 +1,12 @@
 # Journal des versions
 
+## 39.1.1 — 12 décembre 2026
+
+- Le script continue de chercher un secours compatible quand le lecteur ne propose aucune variante AVC. Jusqu’ici, une tentative de changement de format impossible pouvait mettre fin à cette recherche.
+- Un secours dont les derniers morceaux sont encore publicitaires cède sa place même si le marqueur de pub a disparu. À l’inverse, deux morceaux de direct après la pub permettent de réutiliser ce secours si le marqueur reste affiché.
+- Si une demande de jeton se termine après l’abandon d’une session, le script évite la demande de liste des qualités qui aurait suivi.
+- Les nouveaux tests couvrent les listes HEVC et AV1, y compris le passage temporaire en AVC et le retour. Le décodage de ces formats sur Twitch reste à valider.
+
 ## 39.1.0 — 12 décembre 2026
 
 ### Directs

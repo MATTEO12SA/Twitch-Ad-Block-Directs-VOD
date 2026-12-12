@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAD VAFT MATTEO12SA
 // @namespace    https://github.com/MATTEO12SA/twitch-vaft-violentmonkey
-// @version      39.1.0
+// @version      39.1.1
 // @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions), filtre les pré-rolls et mid-rolls VOD VAST pris en charge, et refuse les pubs fixes dont la pub à la pause.
 // @updateURL    https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
@@ -55,7 +55,7 @@
     // its own), and the number it sets is above every fork's (ryanbr 100, others up to 685 in December 2026), so a
     // vaft loading after it stands down by its own test. Was 93 (vaft 68.5.7): ryanbr's 68.5.14 then ran beside it.
     const ourTwitchAdSolutionsVersion = 9999;// Used to prevent conflicts with outdated versions of the scripts
-    const MATTEO12SA_VERSION = '39.1.0';// MATTEO12SA: shown in the console; a test keeps it equal to @version
+    const MATTEO12SA_VERSION = '39.1.1';// MATTEO12SA: shown in the console; a test keeps it equal to @version
     vaftLog('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (window.top === window.self) vaftLog('Twitch Ad Block ' + MATTEO12SA_VERSION + ' chargé', 'info');
     window[Symbol.for('MATTEO12SA.vaft.version')] = MATTEO12SA_VERSION;// MATTEO12SA: quoted by the missed-ad alarm
@@ -2845,6 +2845,8 @@
             const json = await response.json();
             const spat = json?.data?.streamPlaybackAccessToken || json?.streamPlaybackAccessToken;
             if (!spat?.value || !spat.signature) return null;
+            // MATTEO12SA 39.1.1: the ad can end while the token or its JSON body is still in flight.
+            if (streamInfo.Retired || streamInfo.TableDisabled || opening.get(playerType) !== request) return null;
             const masterResponse = await fetchPlaylistWithin(realFetch, backupMasterUrl(streamInfo, spat), 5000);
             if (masterResponse.status !== 200) return null;
             const master = await masterResponse.text();
@@ -2966,8 +2968,10 @@
                     if (await tableOpenBackup(streamInfo, lane, realFetch, generation)) continue;
                     if (!current() || !lane.breakActive) break;
                     streamInfo.AllBackupsAdLaden = true;
-                    // No backup in the player's codec (HEVC or AV1): the player goes to AVC.
-                    if (lane.codecMissing > 0 && !streamInfo.IsUsingModifiedM3U8 && tableMoveToAvc(streamInfo, lane, 'no backup in its codec')) break;
+                    // tableMoveToAvc also returns true to forbid blanks on an enhanced-only player.
+                    // Without an AVC master, keep checking compatible sessions for the end of their own ad.
+                    if (lane.codecMissing > 0 && streamInfo.ModifiedM3U8 && !streamInfo.IsUsingModifiedM3U8 &&
+                        tableMoveToAvc(streamInfo, lane, 'no backup in its codec')) break;
                     lane.backupRounds++;
                     lane.backupTried.clear();
                     lane.codecMissing = 0;
@@ -2994,11 +2998,12 @@
                 }
                 if (!current() || lane.backup !== backup) break;
                 const simulatedAd = SimulatedAdsDepth > 0 && backup.index < SimulatedAdsDepth - 1;
-                const ad = parsed?.hasAds || simulatedAd;
+                // A backup may retain the marker after its own ad, or lose it before its last ad segment.
+                const ad = simulatedAd || (parsed && (tableInBreak(parsed) || (parsed.hasAdSegment && parsed.liveAfterAds < 2)));
                 const last = parsed?.lastLive?.n;
                 const usable = parsed?.ok && !parsed.ended && !parsed.unnumberedLive && last != null;
                 if (usable && !simulatedAd) tableAbsorb(lane, parsed, 'backup', 'backup ' + backup.playerType + ' ' + backup.url);
-                if (ad && parsed?.ok) {
+                if (ad && parsed?.ok && !parsed.ended && !parsed.unnumberedLive) {
                     lane.backupDelivered = true;
                     if (!streamInfo.LoggedBackupAdsByType) streamInfo.LoggedBackupAdsByType = new Set();
                     streamInfo.LoggedBackupAdsByType.add(backup.playerType);

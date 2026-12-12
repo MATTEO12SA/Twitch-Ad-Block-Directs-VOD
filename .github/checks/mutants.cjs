@@ -161,6 +161,10 @@ const MUTANTS = [
     ['priorite-fps', 'une variante trop petite est choisie pour sa fréquence', [['delta < best.delta || (delta === best.delta && score < best.score)', 'score < best.score || (score === best.score && delta < best.delta)']], ['tests/stability.test.cjs']],
     ['retour-sans-numeros-perdu', 'un direct sans numéros est remplacé par du vide', [['if (parsed.unnumberedLive) {', 'if (false) {']], ['tests/live-table.cjs']],
     ['fin-sans-marqueur', 'les dernières pubs sans annonce terminent la coupure', [['const inBreak = simulated || tableInBreak(parsed) || heldTail;', 'const inBreak = simulated || tableInBreak(parsed);']], ['tests/live-table.cjs']],
+    // 39.1.1: stale work and ad state on the backup itself.
+    ['secours-jeton-tardif', 'un jeton arrivé après la coupure lance encore une demande de qualités', [['if (streamInfo.Retired || streamInfo.TableDisabled || opening.get(playerType) !== request) return null;', '']], ['tests/stability.test.cjs']],
+    ['secours-sans-avc', 'la recherche se termine même sans passage en AVC possible', [['if (lane.codecMissing > 0 && streamInfo.ModifiedM3U8 &&', 'if (lane.codecMissing > 0 &&']], ['tests/stability.test.cjs']],
+    ['secours-marqueur-seul', 'la présence du marqueur décide à elle seule si le secours a une pub', [['const ad = simulatedAd || (parsed && (tableInBreak(parsed) || (parsed.hasAdSegment && parsed.liveAfterAds < 2)));', 'const ad = simulatedAd || parsed?.hasAds;']], ['tests/stability.test.cjs']],
     // VOD module.
     ['vod-rien-bloque', 'plus aucune pub VOD n\'est bloquée', [['if (params.get(\'rt\') !== \'vast3\' || !', 'if (true || params.get(\'rt\') !== \'vast3\' || !']]],
     ['vod-midroll-oublie', 'les mid-rolls VOD passent', [['![\'preroll\', \'midroll\'].includes(params.get(\'bp\'))', '![\'preroll\'].includes(params.get(\'bp\'))']]],

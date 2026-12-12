@@ -14,7 +14,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { source: script, loadChromium, testBrowsers } = require('./helpers.cjs');
-const { openFakeTwitch, segments, prefetches, sequenceOf } = require('./fake-twitch.cjs');
+const { openFakeTwitch, segments, prefetches, sequenceOf, USHER } = require('./fake-twitch.cjs');
 const chromium = loadChromium();
 const numberOf = u => Number(u.match(/-(\d+)\.(?:ts|mp4)/)?.[1]);
 const mark = u => (u.includes('/ad-') ? 'A' : 'L') + numberOf(u);
@@ -117,7 +117,7 @@ function assertNothingSkipped(r) {
 }
 
 for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
-    test(`${name}: live-number table (39.1.0)`, { timeout: 300000 }, async t => {
+    test(`${name}: live-number table (39.1.1)`, { timeout: 300000 }, async t => {
         const browser = await chromium.launch({ executablePath, headless: true });
         t.after(() => browser.close());
         const open = (storage = {}) => openFakeTwitch(browser, script, { storage: { matteo12sa_debug: '1', matteo12sa_liveTable: 'true', ...storage } });
@@ -182,6 +182,70 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 assert.deepEqual((await fake.messages()).filter(m => m.key === 'ReloadPlayer').map(m => m.kind), ['forced-ad-end']);
             } finally { await fake.close(); }
         });
+        for (const codec of ['hevc', 'av1']) {
+            await t.test('39.1.1: ' + codec + ' to AVC and back through the master and the actual variant URLs', async () => {
+                const fake = await open({ matteo12sa_warmBackups: 'false' });
+                try {
+                    const state = fake.twitch.state;
+                    state.enhanced = codec;
+                    state.enhancedBackups = [];
+                    state.fmp4 = true;
+                    const marker = codec === 'av1' ? /av01\./ : /hev1\./;
+                    assert.match((await fake.fetchText(USHER)).text, marker);
+                    await fake.useVariant('-1440p60.');
+                    state.mainAds = true;
+                    const cold = await fake.poll();
+                    assert.equal(cold.key, 'fixture-playlist');
+                    assert.doesNotMatch(cold.text, /\/ad-|#EXT-X-MAP|#EXT-X-ENDLIST/);
+                    const swapped = (await fake.fetchText(USHER)).text;
+                    assert.doesNotMatch(swapped, /hev1\.|av01\.|-1440p60\./);
+                    assert.match(swapped, /avc1\./);
+                    await fake.useVariant('-chunked.');
+                    const during = await fake.poll();
+                    assert.match(during.url, /-chunked\./);
+                    assert.ok(segments(during.text).some(u => u.includes('/live-')), during.text);
+                    assert.doesNotMatch(during.text, /\/ad-/);
+                    state.mainAds = false;
+                    assert.notEqual(await fake.pollUntilBreakEnds(), null);
+                    assert.match((await fake.fetchText(USHER)).text, marker);
+                    await fake.useVariant('-1440p60.');
+                    const after = await fake.poll();
+                    assert.match(after.url, /-1440p60\./);
+                    assert.ok(segments(after.text).some(u => u.includes('/live-')), after.text);
+                    assert.deepEqual((await fake.messages()).filter(m => m.key === 'ReloadPlayer').map(m => m.kind),
+                        ['codec-avc', 'codec-restore']);
+                    assert.deepEqual(fake.pageErrors, []);
+                } finally { await fake.close(); }
+            });
+        }
+
+        await t.test('39.1.1: AV1-only master waits for its compatible backup, with no blank or impossible switch', async () => {
+            const fake = await open({ matteo12sa_warmBackups: 'false' });
+            try {
+                const state = fake.twitch.state;
+                state.enhanced = 'av1';
+                state.enhancedOnly = true;
+                state.enhancedBackups = ['mobile_feed'];
+                state.mainAds = state.backupAds = true;
+                await fake.useVariant('-1440p60.');
+                const first = await fake.poll();
+                assert.equal(first.key, 'fixture-playlist');
+                assert.doesNotMatch(first.text, /\/ad-|#EXT-X-MAP|#EXT-X-ENDLIST/);
+                state.backupAds = false;
+                await fake.expectLine(/Pub bloquée, flux de secours : mobile_feed|Live table: backup mobile_feed .*session kept ready/, 8500);
+                let current;
+                for (let i = 0; i < 10; i++) {
+                    current = await fake.poll();
+                    if (segments(current.text).length) break;
+                    await fake.pause(200);
+                }
+                assert.ok(segments(current.text).some(u => u.includes('/live-')), current.text);
+                assert.doesNotMatch(current.text, /\/ad-/);
+                assert.deepEqual((await fake.messages()).filter(m => m.key === 'ReloadPlayer'), []);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
         await t.test('HEVC from the opening ad, AVC-only backups: no blank, no late switch back to AVC', async () => {
             const fake = await open({ matteo12sa_warmBackups: 'false' });
             try {
@@ -189,7 +253,7 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 state.enhanced = true;
                 await fake.useVariant('-1440p60.');
                 // Cache the enhanced page master before the backup masters are requested.
-                await fake.ask({ key: 'fixture-fetch', url: require('./fake-twitch.cjs').USHER }, ['fixture-fetched']);
+                await fake.fetchText(USHER);
                 state.enhanced = false;
                 state.mainAds = true;
                 const opening = await fake.poll();

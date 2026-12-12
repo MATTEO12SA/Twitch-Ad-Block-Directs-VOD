@@ -146,10 +146,12 @@ const grab = name => legacySource.match(new RegExp('\\n    (?:async )?function '
 //      Scope player repairs and settings to their session, recover gaps and failed nudges, remove speed changes,
 //      explain reloads. Track stalled startup and late polls, guard missing media sequences, wait for fillable gaps.
 //      See stability.test.cjs and the table + page browser tests.
+//  24. 39.1.1: retry compatible streams on enhanced-only players, recognise held ad tails and expired ad markers
+//      on backups, and stop stale token replies before the master request.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        '6bab78516a04d15b69339c3a53011a0a3935cff5284bcadaf79c3e43ab407742');
+        '514cb2a8729655758902c374668229110a710f1a9a0836eb1e9795a3132eae85');
     // No direct console call is left in the engine: every line goes through vaftLog and carries the MATTEO12SA tag.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     // Test overhaul (Dec 2026): no other line of this test reads the code's text. The fingerprint above already changes

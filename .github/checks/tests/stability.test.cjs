@@ -40,6 +40,89 @@ test('prefer 720p30 over 360p60 for a 1080p60 player, fps still breaks ties', ()
     assert.equal(scope.tablePickVariant(text + variant('1280x720', 60, 'best'), stream.Urls[media]).url, 'best');
 });
 
+// 39.1.1: end-of-break races and enhanced-only players.
+test('a late token must not start a master request after the session is discarded', async () => {
+    const { scope, stream } = engine();
+    let release, reads = 0;
+    scope.getAccessToken = () => new Promise(resolve => { release = resolve; });
+    const pending = scope.tableOpenSession(stream, 'site', async () => {
+        reads++;
+        return new Response('#EXTM3U\n' + variant('1920x1080', 60, media));
+    });
+    scope.tableBreakEnded(stream, scope.Date.now());
+    release(Response.json({ streamPlaybackAccessToken: { value: 'sample', signature: 'sample' } }));
+    assert.equal(await pending, null);
+    assert.equal(reads, 0);
+});
+
+function backupFixture(codecs = 'avc1.4d') {
+    const context = engine();
+    const { scope, stream, lane } = context;
+    stream.IsShowingAd = lane.breakActive = true;
+    stream.Urls[media].Codecs = codecs;
+    lane.mainSeenAt = scope.Date.now();
+    scope.BackupPlayerTypes = ['mobile_feed', 'site'];
+    scope.PreferLowQualityBackup = false;
+    for (const type of scope.BackupPlayerTypes) {
+        stream.BackupEncodingsM3U8Cache[type] = '#EXTM3U\n' + variant('1920x1080', 60, type);
+        stream.BackupSessionStartedAt[type] = scope.Date.now();
+    }
+    scope.setTimeout = (fn, ms) => {
+        if (ms === 1000 || ms === 500) {
+            scope.advance(ms);
+            queueMicrotask(fn);
+        }
+    };
+    return context;
+}
+
+const adTag = '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n';
+const commercial = '#EXTINF:2,Amazon|fixture\nhttps://fixture.invalid/ad.ts\n';
+
+for (const codec of ['hvc1.1.6.L150.B0', 'av01.0.12M.08']) {
+    test('enhanced-only player keeps checking its compatible stream after an ad on that stream: ' + codec, async () => {
+        const { scope, stream, lane } = backupFixture(codec);
+        lane.mainEdge = 82;
+        stream.BackupEncodingsM3U8Cache.mobile_feed = stream.BackupEncodingsM3U8Cache.mobile_feed.replace('avc1.4d', codec);
+        assert.ok(!stream.ModifiedM3U8);
+        let polls = 0;
+        await scope.tablePollBackup(stream, lane, async url => {
+            assert.equal(url, 'mobile_feed');
+            return new Response(++polls === 1 ? '#EXTM3U\n' + adTag + commercial : playlist(80));
+        });
+        assert.ok(lane.rows.get(80)?.backup);
+        assert.equal(lane.backup.playerType, 'mobile_feed');
+        assert.equal(scope.messages.length, 0);
+    });
+}
+
+test('a backup with unmarked ads at its tail yields without waiting six seconds', async () => {
+    const { scope, stream, lane } = backupFixture();
+    lane.mainEdge = 122;
+    let first = 0;
+    await scope.tablePollBackup(stream, lane, async url => {
+        if (url === 'site') return new Response(playlist(120));
+        first++;
+        return new Response(playlist(100) + commercial);
+    });
+    assert.equal(first, 1);
+    assert.equal(lane.backup.playerType, 'site');
+    assert.ok(lane.rows.get(120)?.backup);
+});
+
+test('a finished ad still listed before two live segments does not discard a clean backup', async () => {
+    const { scope, stream, lane } = backupFixture();
+    lane.mainEdge = 41;
+    const urls = new Set();
+    await scope.tablePollBackup(stream, lane, async url => {
+        urls.add(url);
+        return new Response(playlist(40, 2).replace('#EXT-X-TWITCH-LIVE-SEQUENCE:', adTag + commercial + '#EXT-X-TWITCH-LIVE-SEQUENCE:'));
+    });
+    assert.deepEqual([...urls], ['mobile_feed']);
+    assert.equal(lane.backup.playerType, 'mobile_feed');
+    assert.ok(lane.rows.get(41)?.backup);
+});
+
 test('one in-flight warm-up is shared with the ad search and released afterwards', async () => {
     const { scope, stream, lane } = engine();
     let tokens = 0, masters = 0;
@@ -60,22 +143,9 @@ test('one in-flight warm-up is shared with the ad search and released afterwards
 
 for (const fault of ['stale', 'stale at startup', 'html', 'expired', 'ended', 'missing numbers', 'invalid numbers']) {
     test('an unusable backup yields to the next type: ' + fault, async () => {
-        const { scope, stream, lane } = engine();
-        stream.IsShowingAd = lane.breakActive = true;
-        lane.mainSeenAt = scope.Date.now();
+        const { scope, stream, lane } = backupFixture();
         lane.mainEdge = fault === 'stale at startup' ? null : 100;
-        scope.BackupPlayerTypes = ['mobile_feed', 'site'];
-        for (const type of scope.BackupPlayerTypes) {
-            stream.BackupEncodingsM3U8Cache[type] = '#EXTM3U\n' + variant('1920x1080', 60, type);
-            stream.BackupSessionStartedAt[type] = scope.Date.now();
-        }
         let polls = 0, firstTypePolls = 0;
-        scope.setTimeout = (fn, ms) => {
-            if (ms === 1000 || ms === 500) {
-                scope.advance(ms);
-                queueMicrotask(fn);
-            }
-        };
         await scope.tablePollBackup(stream, lane, async url => {
             polls++;
             if (url === 'site') return new Response(playlist(100));

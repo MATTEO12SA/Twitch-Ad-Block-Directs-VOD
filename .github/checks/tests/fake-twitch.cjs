@@ -77,6 +77,7 @@ function fakeTwitch() {
                 info + ',VIDEO="' + name + '",FRAME-RATE=60.000', url];
     };
     const hevc = { name: '1440p60', resolution: '2560x1440', codecs: 'hev1.1.6.L150.B0,mp4a.40.2', bandwidth: 9000000, score: 8 };
+    const av1 = { ...hevc, codecs: 'av01.0.12M.08,mp4a.40.2' };
     const avc = [{ name: 'chunked', label: '1080p60', resolution: '1920x1080', codecs: 'avc1.64002A,mp4a.40.2', bandwidth: 6000000, score: 7 },
         { name: '720p60', resolution: '1280x720', codecs: 'avc1.4D401F,mp4a.40.2', bandwidth: 3000000, score: 6 },
         { name: '480p30', resolution: '852x480', codecs: 'avc1.4D401F,mp4a.40.2', bandwidth: 1400000, score: 5 },
@@ -97,10 +98,14 @@ function fakeTwitch() {
         state.serverTime = (Number(state.serverTime) + 1).toFixed(3);
         const newForm = state.masterForm ? state.masterForm === 'v2' : v2;
         const fields = sessionFields(state.serverTime);
+        const allowEnhanced = state.enhanced && (!kind.startsWith('backup-') || !state.enhancedBackups ||
+            state.enhancedBackups.includes(kind.slice('backup-'.length)));
+        const variants = kind === 'backup-autoplay' ? autoplay : !allowEnhanced ? avc :
+            [state.enhanced === 'av1' ? av1 : hevc, ...(state.enhancedOnly ? [] : avc)];
         return ['#EXTM3U',
             ...(newForm ? [['com.amazon.ivs.unavailable-media', 'W10='], ...fields].map(([id, value]) => '#EXT-X-SESSION-DATA:DATA-ID="' + id + '",VALUE="' + value + '"')
                 : ['#EXT-X-TWITCH-INFO:' + fields.map(([id, value]) => id + '="' + value + '"').join(',')]),
-            ...(kind === 'backup-autoplay' ? autoplay : state.enhanced ? [hevc, ...avc] : avc).flatMap((v, i) => variant(kind, newForm, v, i === 0 && kind !== 'backup-autoplay')), ''].join('\n');
+            ...variants.flatMap((v, i) => variant(kind, newForm, v, i === 0 && kind !== 'backup-autoplay')), ''].join('\n');
     };
     // A DATERANGE line of Twitch's (ID first, as Twitch writes them all).
     const dateRange = (id, cls, at, attributes) => '#EXT-X-DATERANGE:ID="' + id + '",CLASS="' + cls + '",START-DATE="' + at + '",' + attributes;

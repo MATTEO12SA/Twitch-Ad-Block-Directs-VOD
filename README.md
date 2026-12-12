@@ -2,7 +2,7 @@
 
 Un script pour bloquer les pubs de Twitch, en direct et en rediffusion, et garder la meilleure qualité disponible.
 
-**Version 39.1.0** · pour [Violentmonkey](https://violentmonkey.github.io/get-it/) · [licence MIT](LICENSE)
+**Version 39.1.1** · pour [Violentmonkey](https://violentmonkey.github.io/get-it/) · [licence MIT](LICENSE)
 
 **[➜ Installer le script](https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js)** · [Nouveautés](.github/CHANGELOG.md) · [Signaler un problème](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues)
 
@@ -35,7 +35,12 @@ Dans Violentmonkey, ouvrir le script **TwitchAD VAFT MATTEO12SA**, remplacer tou
 
 Le script essaie aussi de garder la qualité choisie dans un onglet masqué et de préserver le mode « Auto » et le son coupé après une pub.
 
-## Nouveau dans la 39.1.0
+## Nouveau dans la 39.1.1
+
+- **Chaînes sans AVC.** Quand le lecteur ne propose que du HEVC ou de l’AV1, le script continue de vérifier si un secours compatible a retrouvé le direct.
+- **Fin de pub sur le secours.** Le script regarde aussi les derniers morceaux de vidéo pour savoir si la pub continue. Il peut ainsi réutiliser un flux propre même si Twitch y laisse encore l’annonce de la pub.
+
+### Depuis la 39.1.0
 
 - **Secours en panne.** Si un flux de remplacement est vide ou inaccessible, le script essaie le suivant. Il change aussi de flux si le secours reste bloqué pendant six secondes alors que le direct avance ou que la chaîne vient de s’ouvrir.
 - **Qualité de l’image.** Pour un direct en 1080p à 60 images par seconde, le script préfère par exemple un secours en 720p à 30 images par seconde à un 360p à 60.
@@ -80,7 +85,7 @@ Les lignes du script commencent par **MATTEO12SA**, en violet. Par défaut, seul
 
 | Ligne | Ce que ça veut dire |
 |---|---|
-| `Twitch Ad Block 39.1.0 chargé` | Le script est actif. |
+| `Twitch Ad Block 39.1.1 chargé` | Le script est actif. |
 | `Pub détectée sur … (mid-roll)` | Twitch envoie une pub. |
 | `Pub bloquée, flux de secours : mobile_feed` | La pub est remplacée par un flux sans pub. |
 | `Fin de la pub (37 s de blocage)` | Le direct normal reprend. |

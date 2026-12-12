@@ -1,5 +1,13 @@
 # Validation et contribution
 
+## Version 39.1.1 — 12 décembre 2026
+
+Les commandes rapides sont indiquées dans la section 39.1.0. Les 107 tests Node et les 238 tests navigateur ont réussi en local. Le scénario supplémentaire d’une pub imitée sur Twitch a toutefois relevé 45 s en 360p alors qu’une meilleure qualité revenait pendant la coupure.
+
+- Cinq tests de `stability.test.cjs` échouent sur la 39.1.0 et passent sur la 39.1.1. Ils couvrent un jeton tardif, deux flux sans variante AVC (HEVC et AV1) et deux décalages entre les marqueurs et la vidéo du secours. Dans le cas d’une pub qui perd son marqueur, le premier secours est lu une fois au lieu de sept avant de passer au suivant.
+- Dans `live-table.cjs`, deux tests relisent la liste des qualités et suivent les adresses de vidéo avant, pendant et après le passage en AVC. Un troisième attend qu’un secours AV1 redevienne propre quand le lecteur ne dispose d’aucune variante AVC. Le lecteur est simulé, le navigateur exécute le Worker du script.
+- Trois nouveaux défauts volontaires sont détectés sous Node. Pour les reproduire, lancer `node mutants.cjs --node-only secours-jeton-tardif secours-sans-avc secours-marqueur-seul`.
+
 ## Version 39.1.0 — 12 décembre 2026
 
 **Source à modifier** — [vaft.user.js](../../vaft.user.js). Les anciennes sources du prototype de la table sont obsolètes. Les régénérer écraserait les corrections apportées au script depuis la 39.0.0.

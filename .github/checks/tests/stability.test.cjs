@@ -123,6 +123,64 @@ test('a finished ad still listed before two live segments does not discard a cle
     assert.ok(lane.rows.get(41)?.backup);
 });
 
+// 39.2.1: verify effects of filtering, not just the input labels.
+for (const table of [true, false]) {
+    test('no unsolicited opening-ad segment read, table=' + table, async () => {
+        const { scope } = engine();
+        scope.LiveTable = table;
+        scope.tablePollBackup = () => {};
+        scope.BackupPlayerTypes = [];
+        scope.PreferLowQualityBackup = false;
+        const reads = [];
+        scope.fetch = async url => { reads.push(url); return new Response(''); };
+        const text = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n' + adTag + commercial;
+        await scope.processPlaylist(media, text, scope.fetch);
+        assert.deepEqual(reads, []);
+    });
+}
+
+test('CUE-OUT and CUE-IN override a misleading live title and restore the following live numbers', () => {
+    const { scope, lane } = engine();
+    const text = playlist(40, 1) + '#EXT-X-CUE-OUT:2\n#EXTINF:2,live\nhttps://fixture.invalid/ad.ts\n' +
+        '#EXT-X-CUE-IN\n#EXT-X-TWITCH-LIVE-SEQUENCE:42\n#EXTINF:2,live\nhttps://fixture.invalid/42.ts\n';
+    const parsed = scope.tableParse(text);
+    assert.deepEqual(Array.from(parsed.items, item => item.n), [40, null, 42]);
+    assert.ok(scope.tableInBreak(parsed));
+    scope.tableAbsorbBlanks(lane, parsed, scope.Date.now());
+    assert.deepEqual([...scope.AdSegmentCache.keys()], ['https://fixture.invalid/ad.ts']);
+    const resumed = scope.tableParse(text + '#EXTINF:2,live\nhttps://fixture.invalid/43.ts\n');
+    assert.equal(scope.tableInBreak(resumed), false);
+    assert.equal(resumed.lastLive.n, 43);
+});
+
+test('the live table avoids building verbose output when debug is off', async () => {
+    const { scope, stream, lane } = engine();
+    stream.TableActive = true;
+    lane.breakEndedAt = scope.Date.now();
+    const lines = [];
+    scope.vaftLog = text => lines.push(text);
+    scope.vaftLog.debug = false;
+    await scope.processPlaylist(media, playlist(8), scope.fetch);
+    assert.equal(lines.filter(line => line.includes('[AD DEBUG] Live table ')).length, 0);
+    scope.vaftLog.debug = true;
+    await scope.processPlaylist(media, playlist(9), scope.fetch);
+    assert.equal(lines.filter(line => line.includes('[AD DEBUG] Live table ')).length, 1);
+});
+
+test('a protected unmarked segment does not spend the missed-ad alert for a real leak', async () => {
+    const { scope, stream } = engine();
+    stream.TableActive = true;
+    const unknown = playlist(10) + commercial;
+    await scope.processPlaylist(media, unknown, scope.fetch);
+    assert.ok(scope.AdSegmentCache.has('https://fixture.invalid/ad.ts'));
+    const alarms = () => scope.messages.filter(m => m.key === 'MissedAdAlarm').length;
+    assert.equal(alarms(), 0);
+    scope.LiveTable = false;
+    const raw = playlist(15) + commercial.replace('ad.ts', 'another-ad.ts');
+    assert.equal(await scope.processPlaylist(media, raw, scope.fetch), raw);
+    assert.equal(alarms(), 1);
+});
+
 // 39.2.0: the low-quality stream stays active during an optional quality check.
 function autoplayFixture() {
     const context = backupFixture();

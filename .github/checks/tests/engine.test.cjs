@@ -150,10 +150,12 @@ const grab = name => legacySource.match(new RegExp('\\n    (?:async )?function '
 //      on backups, and stop stale token replies before the master request.
 //  25. 39.2.0: during autoplay only, probe one better existing session at most every four seconds, without blocking
 //      the working stream. Ignore stale or disjoint replies. Controlled by the existing FullQualityFirst option.
+//  26. 39.2.1: drop unused opening-ad reads in both engines, skip expensive debug formatting when disabled,
+//      and preserve the missed-ad alarm for unprotected media instead of already filtered addresses.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        'baefcc28d196e99786dcbcc092267b3bea3a0e6b6e1e93742bf318abe6cc9350');
+        'f02858a89d1aa5220a2d0a1ea3e7ca42b111049294367d94c18b611e57e08920');
     // No direct console call is left in the engine: every line goes through vaftLog and carries the MATTEO12SA tag.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     // Test overhaul (Dec 2026): no other line of this test reads the code's text. The fingerprint above already changes

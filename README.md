@@ -2,7 +2,7 @@
 
 Un script pour bloquer les pubs de Twitch, en direct et en rediffusion, et garder la meilleure qualité disponible.
 
-**Version 39.2.0** · pour [Violentmonkey](https://violentmonkey.github.io/get-it/) · [licence MIT](LICENSE)
+**Version 39.2.1** · pour [Violentmonkey](https://violentmonkey.github.io/get-it/) · [licence MIT](LICENSE)
 
 **[➜ Installer le script](https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js)** · [Nouveautés](.github/CHANGELOG.md) · [Signaler un problème](https://github.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/issues)
 
@@ -35,7 +35,11 @@ Dans Violentmonkey, ouvrir le script **TwitchAD VAFT MATTEO12SA**, remplacer tou
 
 Le script essaie aussi de garder la qualité choisie dans un onglet masqué et de préserver le mode « Auto » et le son coupé après une pub.
 
-## Nouveau dans la 39.2.0
+## Nouveau dans la 39.2.1
+
+Le script évite une demande inutile au démarrage et prépare moins de messages quand le diagnostic est désactivé. Un morceau de pub déjà bloqué ne masque plus l’alerte pour une pub qui passerait juste après.
+
+### Depuis la 39.2.0
 
 Si le lecteur passe en 360p faute de mieux pendant une pub, le script vérifie si un secours de meilleure qualité est revenu. Il peut ainsi retrouver une image plus nette avant la fin de la pub. Il garde le flux en cours pendant chaque vérification.
 
@@ -90,7 +94,7 @@ Les lignes du script commencent par **MATTEO12SA**, en violet. Par défaut, seul
 
 | Ligne | Ce que ça veut dire |
 |---|---|
-| `Twitch Ad Block 39.2.0 chargé` | Le script est actif. |
+| `Twitch Ad Block 39.2.1 chargé` | Le script est actif. |
 | `Pub détectée sur … (mid-roll)` | Twitch envoie une pub. |
 | `Pub bloquée, flux de secours : mobile_feed` | La pub est remplacée par un flux sans pub. |
 | `Fin de la pub (37 s de blocage)` | Le direct normal reprend. |

@@ -1,5 +1,12 @@
 # Journal des versions
 
+## 39.2.1 — 12 décembre 2026
+
+- Suppression d’une lecture de liste inutile au démarrage dans les deux moteurs de direct.
+- Réduction du travail de journalisation lorsque le diagnostic est désactivé.
+- L’alerte de pub manquée reste disponible si l’adresse précédente a déjà été neutralisée.
+- Ajout de contrôles sur les balises de début et de fin de pub quand le titre du segment indique encore le direct.
+
 ## 39.2.0 — 12 décembre 2026
 
 Pendant une pub, quand seul le secours basse définition (`autoplay`) est disponible, le script peut retrouver une meilleure qualité sans recharger le lecteur. Il vérifie une liste de secours déjà ouverte au maximum toutes les quatre secondes. La lecture en cours continue pendant la vérification, sans nouvelle demande de jeton pour cette recherche.

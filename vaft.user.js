@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAD VAFT MATTEO12SA
 // @namespace    https://github.com/MATTEO12SA/twitch-vaft-violentmonkey
-// @version      39.2.0
+// @version      39.2.1
 // @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions), filtre les pré-rolls et mid-rolls VOD VAST pris en charge, et refuse les pubs fixes dont la pub à la pause.
 // @updateURL    https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
@@ -55,7 +55,7 @@
     // its own), and the number it sets is above every fork's (ryanbr 100, others up to 685 in December 2026), so a
     // vaft loading after it stands down by its own test. Was 93 (vaft 68.5.7): ryanbr's 68.5.14 then ran beside it.
     const ourTwitchAdSolutionsVersion = 9999;// Used to prevent conflicts with outdated versions of the scripts
-    const MATTEO12SA_VERSION = '39.2.0';// MATTEO12SA: shown in the console; a test keeps it equal to @version
+    const MATTEO12SA_VERSION = '39.2.1';// MATTEO12SA: shown in the console; a test keeps it equal to @version
     vaftLog('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (window.top === window.self) vaftLog('Twitch Ad Block ' + MATTEO12SA_VERSION + ' chargé', 'info');
     window[Symbol.for('MATTEO12SA.vaft.version')] = MATTEO12SA_VERSION;// MATTEO12SA: quoted by the missed-ad alarm
@@ -219,7 +219,6 @@
             // Resolutions / URL map
             Urls: Object.create(null),// xxx.m3u8 -> { Resolution: "284x160", FrameRate: 30.0 }
             ResolutionList: [],
-            RequestedAds: new Set(),
             RemovedClientAdSlots: new Set(),// MATTEO12SA: twitch-maf-ad slot IDs already reported, see removeClientAdSlotMarkers
             // Modified m3u8 state
             ModifiedM3U8: null,
@@ -1618,7 +1617,7 @@
             streamInfo.LoggedOfflineTransition = true;
             vaftLog('[AD DEBUG] Stream ended / offline shape detected — m3u8 has #EXT-X-ENDLIST with no segments. Possible Twitch detection response, broadcaster ended stream, or natural end-of-broadcast');
         }
-        if (!streamInfo.HasCheckedUnknownTags) {
+        if (vaftLog.debug && !streamInfo.HasCheckedUnknownTags) {
             streamInfo.HasCheckedUnknownTags = true;
             const unknownAdTags = textStr.match(/#EXT[^:\n]*(?:ad|cue|scte|sponsor)[^:\n]*/gi);
             if (unknownAdTags) {
@@ -1727,20 +1726,8 @@
                     isStrippingAdSegments: false
                 });
             }
-            if (!streamInfo.IsMidroll) {
-                const lines = textStr.split(/\r?\n/);
-                for (let i = 0; i < lines.length; i++) {
-                    const line = lines[i];
-                    if (line.startsWith('#EXTINF') && lines.length > i + 1) {
-                        if (!line.includes(',live') && !streamInfo.RequestedAds.has(lines[i + 1])) {
-                            // Only request one .ts file per .m3u8 request to avoid making too many requests
-                            streamInfo.RequestedAds.add(lines[i + 1]);
-                            fetch(lines[i + 1]).then((response) => response.blob()).catch(() => {});
-                            break;
-                        }
-                    }
-                }
-            }
+            // MATTEO12SA 39.2.1: only fetch video requested by the player. A discarded
+            // pre-roll read could hit the network before its URL was in AdSegmentCache.
             const currentResolution = streamInfo.Urls[url];
             if (!currentResolution) {
                 vaftLog('Ads will leak due to missing resolution info for ' + url);
@@ -2289,7 +2276,6 @@
                 streamInfo.IsStrippingAdSegments = false;
                 streamInfo.NumStrippedAdSegments = 0;
                 streamInfo.ActiveBackupPlayerType = null;
-                streamInfo.RequestedAds?.clear?.();
                 streamInfo.FailedBackupPlayerTypes?.clear?.();
                 if (streamInfo.LoggedBackupAdsByType) streamInfo.LoggedBackupAdsByType.clear();
                 streamInfo.LoggedContamReorderThisBreak = false;
@@ -3130,7 +3116,6 @@
         for (const playerType of streamInfo.TableSpent || []) streamInfo.BackupEncodingsM3U8Cache[playerType] = null;
         if (streamInfo.TableSpent) streamInfo.TableSpent.clear();
         streamInfo.TableWarmAt = 0;
-        streamInfo.RequestedAds.clear();
         streamInfo.BackupOpening.clear();
         // A quality abandoned during the break must not switch codecs on its next poll.
         for (const other of Object.values(streamInfo.TableLanes)) {
@@ -3272,21 +3257,16 @@
         else if (!inBreak && streamInfo.IsShowingAd && !otherInBreak) tableBreakEnded(streamInfo, now);
         if (!parsed.hasAdSegment) lane.justEndedWithAds = false;
         if (!adMarked && !heldTail) {
-            if (!lane.justEndedWithAds) reportUnmarkedAdSegments(textStr, streamInfo);// the missed-ad alarm
+            // A segment already intercepted by the worker is not evidence that an ad reached
+            // the player. Keep the alarm available for a later unprotected playlist.
+            if (!lane.justEndedWithAds && parsed.hasAdSegment && parsed.items.some(item =>
+                item.n === null && !item.hint && (!item.url.startsWith('https://') || !AdSegmentCache.has(item.url)))) {
+                reportUnmarkedAdSegments(textStr, streamInfo);
+            }
             tableWarm(streamInfo, realFetch);
         }
         if (!lane.breakActive && !tableWantsBackup(lane, now)) lane.backup = null;
         if (tableWantsBackup(lane, now)) tablePollBackup(streamInfo, lane, realFetch);
-        if (inBreak && !streamInfo.IsMidroll) {
-            // Upstream: one ad segment of an opening ad fetched per playlist, as a player would.
-            for (const item of parsed.items) {
-                if (item.n === null && !item.hint && !streamInfo.RequestedAds.has(item.url)) {
-                    streamInfo.RequestedAds.add(item.url);
-                    fetch(item.url).then(response => response.blob()).catch(() => {});
-                    break;
-                }
-            }
-        }
         // At the start of a break, the backup's first playlist is waited for a little (the player has 1 to 3 s of video
         // left): 1.5 s, or 3 s with nothing to give at all (an opening ad).
         if (inBreak && !lane.backupDelivered) {
@@ -3340,7 +3320,7 @@
         // Keep the opt-out and the deduplicated slot log working after the first break too.
         if (parsed.slots.length) out.text = out.text.replace('#EXTM3U\n', () => '#EXTM3U\n' + parsed.slots.join('\n') + '\n');
         lane.lastText = out.text;
-        if (lane.breakActive || t - lane.breakEndedAt < 40000) {
+        if (vaftLog.debug && (lane.breakActive || t - lane.breakEndedAt < 40000)) {
             vaftLog('[AD DEBUG] Live table ' + url.split('?')[0].slice(-18) + (inBreak ? ' break' : ' after') + ': ' + out.lo + '..' + out.hi +
                 ' main ' + out.used.main + ' backup ' + out.used.backup + '(+' + out.used.newBackup + ') blank ' + out.used.blank + '(+' + out.used.newBlank + ')' +
                 ' | page ' + (parsed.firstLive ? parsed.firstLive.n + '..' + parsed.lastLive.n : '-') + ' ads ' + parsed.items.filter(i => i.n === null && !i.hint).length +

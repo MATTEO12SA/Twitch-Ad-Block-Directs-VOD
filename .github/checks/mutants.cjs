@@ -1,9 +1,6 @@
 'use strict';
-// Tests of the tests: each mutant is a copy of the script with one bug put in on purpose, the kind of regression a
-// change could bring. Every check file runs on each copy (VAFT_TEST_SCRIPT, VAFT_TEST_MUTANT=1: the checks that only
-// guard the exact text, fingerprint and documented changes, are skipped). A mutant that no check notices is a hole in
-// the battery. usage: node mutants.cjs [--node-only] [--all-files] [mutant ids...]   (browser files need
-// VAFT_TEST_NODE_MODULES; --all-files runs every file on each mutant, to see which ones notice it)
+// No IDs selects the quick Node sample. --full includes all mutations and browser checks.
+// --node-only restricts the available files. --all-files keeps looking after the first detection.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -168,6 +165,9 @@ const MUTANTS = [
     // 39.2.0: return to full quality while the working low backup keeps advancing.
     ['qualite-sans-delai', 'les lectures de contrôle se succèdent sans délai', [['streamInfo.NextQualityCheck = now + 4000;', 'streamInfo.NextQualityCheck = now;']], ['tests/stability.test.cjs']],
     ['qualite-trop-loin', 'une qualité qui commence après un trou remplace le secours', [['parsed.firstLive.n > low.lastLive + 1', 'false']], ['tests/stability.test.cjs']],
+    ['journal-inutile', 'le journal détaillé reste actif', [['if (vaftLog.debug && (lane.breakActive || t - lane.breakEndedAt < 40000)) {', 'if (true) {']], ['tests/stability.test.cjs']],
+    ['alarme-cache', 'un segment déjà neutralisé déclenche une alerte', [["!item.url.startsWith('https://') || !AdSegmentCache.has(item.url)", 'true']], ['tests/stability.test.cjs']],
+    ['cue-ignore', 'un segment sous CUE-OUT passe pour le direct', [['const isLive = !cue && title !== null', 'const isLive = title !== null']], ['tests/stability.test.cjs']],
     ['qualite-reponse-tardive', 'un ancien contrôle remplace une nouvelle session', [['streamInfo.BackupEncodingsM3U8Cache[playerType] !== master ||', '']], ['tests/stability.test.cjs']],
     // VOD module.
     ['vod-rien-bloque', 'plus aucune pub VOD n\'est bloquée', [['if (params.get(\'rt\') !== \'vast3\' || !', 'if (true || params.get(\'rt\') !== \'vast3\' || !']]],
@@ -183,67 +183,86 @@ const MUTANTS = [
 ];
 
 const args = process.argv.slice(2);
+const only = args.filter(a => !a.startsWith('--'));
 const nodeOnly = args.includes('--node-only');
 const allFiles = args.includes('--all-files');
-const only = args.filter(a => !a.startsWith('--'));
-const files = nodeOnly ? NODE_FILES : [...NODE_FILES, ...BROWSER_FILES.filter(f => fs.existsSync(path.join(__dirname, f)))];
-const original = fs.readFileSync(scriptPath, 'utf8').replace(/\r\n/g, '\n');
+const quick = !only.length && !allFiles && !args.includes('--full');
+const groups = {
+    stability: ['secours-fige-garde', 'secours-en-double', 'priorite-fps', 'type-de-jeton-libre', 'gql-toute-origine',
+        'secours-jeton-tardif', 'secours-sans-avc', 'secours-marqueur-seul', 'qualite-sans-delai', 'qualite-trop-loin',
+        'qualite-reponse-tardive', 'journal-inutile', 'alarme-cache', 'cue-ignore'],
+    vod: ['vod-rien-bloque', 'vod-midroll-oublie', 'vod-trop-large'],
+    'client-ads': ['pub-pause-passe', 'gestionnaire-accepte'],
+    alarm: ['alarme-etiquette-muette', 'alarme-apres-pub', 'alarme-retrecie-muette']
+};
+const target = new Map(Object.entries(groups).flatMap(([name, ids]) => ids.map(id => [id, 'tests/' + name + '.test.cjs'])));
+const ids = new Set(MUTANTS.map(([id]) => id));
+const invalid = args.filter(a => !['--node-only', '--all-files', '--full'].includes(a) && !ids.has(a));
+if (invalid.length || ids.size !== MUTANTS.length || [...target.keys()].some(id => !ids.has(id))) {
+    console.error('Sélection invalide ou identifiants en double', invalid);
+    process.exit(2);
+}
+const selected = MUTANTS.filter(([id]) => quick ? target.has(id) : !only.length || only.includes(id));
+const files = quick ? [...new Set(target.values())] : nodeOnly ? NODE_FILES : [...NODE_FILES, ...BROWSER_FILES];
+const original = fs.readFileSync(process.env.VAFT_TEST_SCRIPT || scriptPath, 'utf8').replace(/\r\n/g, '\n');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vaft-mutants-'));
-// TAP output, whose "not ok N - name" lines name each failing check (Node's default output changes between versions).
-// The longest file takes about 3 min (page-player*.cjs, split on 9 Dec 2026): 30 min before a file is given up.
-const runFile = (testFile, script) => spawnSync(process.execPath, ['--test', '--test-reporter=tap', testFile], {
-    cwd: __dirname, encoding: 'utf8', timeout: 1800000,
-    env: { ...process.env, VAFT_TEST_SCRIPT: script, VAFT_TEST_MUTANT: '1' }
-});
-// Every file must pass on the script as it is (same skips): a file that fails anyway (Playwright missing, a browser
-// that does not start, a flaky check) would make every mutant look seen.
-const intact = path.join(dir, 'intact.user.js');
-fs.writeFileSync(intact, original);
-for (const testFile of files) {
-    const run = runFile(testFile, intact);
-    if (run.status !== 0) {
-        console.log('Le fichier ' + testFile + ' échoue déjà sur le script intact : mesure impossible.\n' + (run.stdout || '').split('\n').filter(l => /not ok|Error|Cannot find/.test(l)).slice(0, 8).join('\n'));
-        fs.rmSync(dir, { recursive: true, force: true });
-        process.exit(2);
+function runFile(testFile, script) {
+    const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', testFile], {
+        cwd: __dirname, encoding: 'utf8', timeout: NODE_FILES.includes(testFile) ? 60000 : 600000,
+        env: { ...process.env, VAFT_TEST_SCRIPT: script, VAFT_TEST_MUTANT: '1' }
+    });
+    const output = run.stdout || '';
+    const names = [...output.matchAll(/^\s*not ok \d+ - (.+)$/gm)].map(m => m[1].trim())
+        .filter(n => !n.endsWith('.cjs') && !/\s# (TODO|SKIP)\b/.test(n));
+    const passed = Number(output.match(/^# pass (\d+)/m)?.[1]);
+    const failed = Number(output.match(/^# fail (\d+)/m)?.[1]);
+    if (run.error || run.signal || !(passed + failed > 0) || failed !== names.length ||
+        run.status !== (failed ? 1 : 0) || /failureType: '(?:testTimeoutFailure|cancelledByParent|testAborted)'/.test(output) ||
+        /^(?:# )?Error: .*asynchronous activity|^# (?:Warning|Error): .*after the test/m.test(output)) {
+        throw Error(testFile + ' interrompu ou bilan incomplet ' + (run.error?.message || run.signal || run.status));
     }
+    return names;
 }
 const results = [];
-for (const [id, what, pairs, first = []] of MUTANTS) {
-    if (only.length && !only.includes(id)) continue;
-    let mutated = original;
-    let problem = '';
-    for (const [from, to, occurrence] of pairs) {
-        const parts = mutated.split(from);
-        const count = parts.length - 1;
-        if (occurrence ? count < occurrence : count !== 1) { problem = 'texte trouvé ' + count + ' fois : ' + from.slice(0, 60); break; }
-        const at = occurrence || 1;
-        mutated = parts.slice(0, at).join(from) + to + parts.slice(at).join(from);
+try {
+    const intact = path.join(dir, 'intact.user.js');
+    fs.writeFileSync(intact, original);
+    for (const testFile of files) {
+        const failed = runFile(testFile, intact);
+        if (failed.length) throw Error('Échec sur le script intact dans ' + testFile + ' — ' + failed.join(', '));
     }
-    const file = path.join(dir, id + '.user.js');
-    fs.writeFileSync(file, mutated);
-    if (!problem && spawnSync(process.execPath, ['--check', file]).status !== 0) problem = 'copie illisible';
-    if (problem) { results.push({ id, what, killers: [], problem }); console.log('?? ' + id + ' : ' + problem); continue; }
-    const killers = [];
-    let unclear = '';
-    for (const testFile of [...first.filter(f => files.includes(f)), ...files.filter(f => !first.includes(f))]) {
-        const run = runFile(testFile, file);
-        if (run.status !== 0) {
-            // Seen only when a named check failed: a file that crashed or ran past its time says nothing about the bug.
-            // A "todo" test ("not ok N - name # TODO reason") fails on every copy, the intact script included: never a
-            // witness.
-            const failed = [...(run.stdout || '').matchAll(/^\s*not ok \d+ - (.+)$/gm)].map(m => m[1])
-                .filter(n => !/^tests[\\/]/.test(n) && !/\s# TODO\b/.test(n));
-            if (!failed.length) { unclear = path.basename(testFile) + (run.signal ? ' a dépassé son délai' : ' s\'est arrêté sans test en échec'); continue; }
-            killers.push(path.basename(testFile) + ' (' + failed.slice(0, 3).join(' | ') + ')');
-            // Seen once is enough, unless every file that sees it is wanted (--all-files, for an audit).
+    for (const [id, what, pairs, first = []] of selected) {
+        let mutated = original;
+        for (const [from, to, occurrence] of pairs) {
+            const parts = mutated.split(from);
+            const at = occurrence || 1;
+            if (occurrence ? parts.length <= at : parts.length !== 2) throw Error(id + ' — texte absent ou ambigu');
+            mutated = parts.slice(0, at).join(from) + to + parts.slice(at).join(from);
+        }
+        if (mutated === original) throw Error(id + ' — copie identique');
+        const file = path.join(dir, id + '.user.js');
+        fs.writeFileSync(file, mutated);
+        if (spawnSync(process.execPath, ['--check', file], { timeout: 10000 }).status !== 0) throw Error(id + ' — copie illisible');
+        const order = quick ? [target.get(id)] : [...new Set([target.get(id), ...first, ...files])].filter(f => files.includes(f));
+        const killers = [];
+        for (const testFile of order) {
+            const failed = runFile(testFile, file);
+            if (!failed.length) continue;
+            const confirmed = quick ? runFile(testFile, file) : failed;
+            const common = failed.filter(n => confirmed.includes(n));
+            if (!common.length) throw Error(id + ' — échec non reproduit');
+            killers.push(path.basename(testFile) + ' (' + common.slice(0, 3).join(' | ') + ')');
             if (!allFiles) break;
         }
+        results.push({ id, killers });
+        console.log((killers.length ? 'vu   ' : 'RATÉ ') + id + ' — ' + what + (killers.length ? '\n       par ' + killers.join('\n       et  ') : ''));
     }
-    const verdict = killers.length || !unclear ? '' : 'résultat incertain : ' + unclear;
-    results.push({ id, what, killers, problem: verdict });
-    console.log((killers.length ? 'vu  ' : verdict ? '??  ' : 'RATÉ') + ' ' + id + ' — ' + what + (killers.length ? '\n       par ' + killers.join('\n       et  ') : verdict ? ' (' + verdict + ')' : ''));
+} catch (error) {
+    console.error('Mesure interrompue — ' + error.message);
+    process.exitCode = 2;
+} finally {
+    fs.rmSync(dir, { recursive: true, force: true });
 }
-fs.rmSync(dir, { recursive: true, force: true });
-const survivors = results.filter(r => !r.killers.length && !r.problem);
-console.log('\n' + (results.length - survivors.length) + ' bug(s) vu(s) sur ' + results.length + (survivors.length ? ' ; jamais vus : ' + survivors.map(r => r.id).join(', ') : ''));
-process.exitCode = survivors.length || results.some(r => r.problem) ? 1 : 0;
+const survivors = results.filter(r => !r.killers.length);
+console.log('\n' + (results.length - survivors.length) + ' bug(s) vu(s) sur ' + selected.length + (survivors.length ? ' ; jamais vus : ' + survivors.map(r => r.id).join(', ') : ''));
+if (!process.exitCode && survivors.length) process.exitCode = 1;

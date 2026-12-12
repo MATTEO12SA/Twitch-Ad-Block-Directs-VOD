@@ -164,7 +164,11 @@ const MUTANTS = [
     // 39.1.1: stale work and ad state on the backup itself.
     ['secours-jeton-tardif', 'un jeton arrivé après la coupure lance encore une demande de qualités', [['if (streamInfo.Retired || streamInfo.TableDisabled || opening.get(playerType) !== request) return null;', '']], ['tests/stability.test.cjs']],
     ['secours-sans-avc', 'la recherche se termine même sans passage en AVC possible', [['if (lane.codecMissing > 0 && streamInfo.ModifiedM3U8 &&', 'if (lane.codecMissing > 0 &&']], ['tests/stability.test.cjs']],
-    ['secours-marqueur-seul', 'la présence du marqueur décide à elle seule si le secours a une pub', [['const ad = simulatedAd || (parsed && (tableInBreak(parsed) || (parsed.hasAdSegment && parsed.liveAfterAds < 2)));', 'const ad = simulatedAd || parsed?.hasAds;']], ['tests/stability.test.cjs']],
+    ['secours-marqueur-seul', 'la présence du marqueur décide à elle seule si le secours a une pub', [['const ad = simulatedAd || (parsed && tableBackupHasAd(parsed));', 'const ad = simulatedAd || parsed?.hasAds;']], ['tests/stability.test.cjs']],
+    // 39.2.0: return to full quality while the working low backup keeps advancing.
+    ['qualite-sans-delai', 'les lectures de contrôle se succèdent sans délai', [['streamInfo.NextQualityCheck = now + 4000;', 'streamInfo.NextQualityCheck = now;']], ['tests/stability.test.cjs']],
+    ['qualite-trop-loin', 'une qualité qui commence après un trou remplace le secours', [['parsed.firstLive.n > low.lastLive + 1', 'false']], ['tests/stability.test.cjs']],
+    ['qualite-reponse-tardive', 'un ancien contrôle remplace une nouvelle session', [['streamInfo.BackupEncodingsM3U8Cache[playerType] !== master ||', '']], ['tests/stability.test.cjs']],
     // VOD module.
     ['vod-rien-bloque', 'plus aucune pub VOD n\'est bloquée', [['if (params.get(\'rt\') !== \'vast3\' || !', 'if (true || params.get(\'rt\') !== \'vast3\' || !']]],
     ['vod-midroll-oublie', 'les mid-rolls VOD passent', [['![\'preroll\', \'midroll\'].includes(params.get(\'bp\'))', '![\'preroll\'].includes(params.get(\'bp\'))']]],

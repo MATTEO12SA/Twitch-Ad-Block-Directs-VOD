@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAD VAFT MATTEO12SA
 // @namespace    https://github.com/MATTEO12SA/twitch-vaft-violentmonkey
-// @version      39.1.1
+// @version      39.2.0
 // @description  Bloque les publicités Twitch en direct (moteur vaft 68.5.7 de ryanbr/TwitchAdSolutions), filtre les pré-rolls et mid-rolls VOD VAST pris en charge, et refuse les pubs fixes dont la pub à la pause.
 // @updateURL    https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
 // @downloadURL  https://raw.githubusercontent.com/MATTEO12SA/Twitch-Ad-Block-Directs-VOD/main/vaft.user.js
@@ -55,7 +55,7 @@
     // its own), and the number it sets is above every fork's (ryanbr 100, others up to 685 in December 2026), so a
     // vaft loading after it stands down by its own test. Was 93 (vaft 68.5.7): ryanbr's 68.5.14 then ran beside it.
     const ourTwitchAdSolutionsVersion = 9999;// Used to prevent conflicts with outdated versions of the scripts
-    const MATTEO12SA_VERSION = '39.1.1';// MATTEO12SA: shown in the console; a test keeps it equal to @version
+    const MATTEO12SA_VERSION = '39.2.0';// MATTEO12SA: shown in the console; a test keeps it equal to @version
     vaftLog('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     if (window.top === window.self) vaftLog('Twitch Ad Block ' + MATTEO12SA_VERSION + ' chargé', 'info');
     window[Symbol.for('MATTEO12SA.vaft.version')] = MATTEO12SA_VERSION;// MATTEO12SA: quoted by the missed-ad alarm
@@ -481,6 +481,8 @@
                     ${tableOpenBackup.toString()}
                     ${tableMoveToAvc.toString()}
                     ${tableWantsBackup.toString()}
+                    ${tableCheckQuality.toString()}
+                    ${tableBackupHasAd.toString()}
                     ${tablePollBackup.toString()}
                     ${tableBreakStarted.toString()}
                     ${tableBreakEnded.toString()}
@@ -2950,7 +2952,63 @@
         return now - lane.mainSeenAt < 12000 && (lane.breakActive ||
             (lane.tailGap && !!lane.backup && now - lane.breakEndedAt < 20000));
     }
-    // Read one backup at a time. After a break only an existing session may finish filling a real gap.
+    // MATTEO12SA 39.2.0: while autoplay is the only clean stream, sample an already-open
+    // higher-quality session. Never block the low-quality poll or request another token here.
+    async function tableCheckQuality(streamInfo, lane, low, realFetch) {
+        const now = Date.now();
+        const want = streamInfo.Urls[lane.url];
+        if (!FullQualityFirst || !want || low.playerType !== 'autoplay' || low.resolution === want.Resolution ||
+            !lane.breakActive || streamInfo.QualityCheck || now < (streamInfo.NextQualityCheck || 0)) return;
+        streamInfo.NextQualityCheck = now + 4000;
+        const height = resolution => Number(String(resolution).split('x')[1]);
+        if (!(height(want.Resolution) > height(low.resolution))) return;
+        const generation = lane.generation;
+        const current = () => lane.backup === low && lane.breakActive && lane.generation === generation &&
+            !streamInfo.Retired && !streamInfo.TableDisabled && tableWantsBackup(lane, Date.now());
+        if (!current()) return;
+        streamInfo.QualityCheck = true;
+        try {
+            // Give the first source every other turn. Rotate the rest so a persistent
+            // ad on mobile_feed cannot prevent the other sessions from recovering.
+            const candidates = BackupPlayerTypes.filter(type => streamInfo.BackupSessionAdSince[type] &&
+                streamInfo.BackupEncodingsM3U8Cache[type] && now - streamInfo.BackupSessionStartedAt[type] < WarmBackupMaxAgeMs);
+            const turn = lane.qualityTurn || 0;
+            if (turn % 2 && candidates.length > 1) {
+                const index = 1 + (Math.floor(turn / 2) % (candidates.length - 1));
+                candidates.unshift(candidates.splice(index, 1)[0]);
+            }
+            lane.qualityTurn = turn + 1;
+            for (const playerType of candidates) {
+                const master = streamInfo.BackupEncodingsM3U8Cache[playerType];
+                const choice = tablePickVariant(master, want);
+                if (!choice || height(choice.resolution) <= height(low.resolution) || height(choice.resolution) > height(want.Resolution)) continue;
+                const response = await fetchPlaylistWithin(realFetch, choice.url, 2500);
+                if (response.status !== 200 || !current()) return;
+                const parsed = tableParse(await response.text());
+                if (!current() || streamInfo.BackupEncodingsM3U8Cache[playerType] !== master ||
+                    !parsed.ok || parsed.ended || parsed.unnumberedLive || !parsed.lastLive || tableBackupHasAd(parsed) ||
+                    parsed.lastLive.n < low.lastLive || parsed.firstLive.n > low.lastLive + 1) return;
+                // Keep all previously listed numbers and hints. New ones carry the new source tag.
+                tableAbsorb(lane, parsed, 'backup', 'backup ' + playerType + ' ' + choice.url);
+                lane.backup = { playerType, url: choice.url, resolution: choice.resolution, index: BackupPlayerTypes.indexOf(playerType),
+                    lastLive: parsed.lastLive.n, advancedAt: Date.now() };
+                lane.backupFirst = parsed.firstLive.n;
+                lane.backupTried.delete('autoplay');
+                delete streamInfo.BackupSessionAdSince[playerType];
+                streamInfo.ActiveBackupPlayerType = playerType;
+                vaftLog('Secours de meilleure qualité disponible (' + height(choice.resolution) + 'p, ' + playerType + ')', 'ok');
+                return;
+            }
+        } catch {
+            vaftLog('[AD DEBUG] Higher-quality backup unavailable — keeping autoplay');
+        } finally {
+            streamInfo.QualityCheck = false;
+        }
+    }
+    function tableBackupHasAd(parsed) {
+        return tableInBreak(parsed) || (parsed.hasAdSegment && parsed.liveAfterAds < 2);
+    }
+    // Read one active backup at a time. After a break only an existing session may finish filling a real gap.
     async function tablePollBackup(streamInfo, lane, realFetch) {
         if (lane.backupPolling) return;
         const generation = lane.generation;
@@ -2996,10 +3054,11 @@
                 } catch (err) {
                     vaftLog('[AD DEBUG] Backup network failure: ' + backup.playerType + ' (' + err.name + ')');
                 }
-                if (!current() || lane.backup !== backup) break;
+                if (!current()) break;
+                if (lane.backup !== backup) continue;// quality improved during this read
                 const simulatedAd = SimulatedAdsDepth > 0 && backup.index < SimulatedAdsDepth - 1;
                 // A backup may retain the marker after its own ad, or lose it before its last ad segment.
-                const ad = simulatedAd || (parsed && (tableInBreak(parsed) || (parsed.hasAdSegment && parsed.liveAfterAds < 2)));
+                const ad = simulatedAd || (parsed && tableBackupHasAd(parsed));
                 const last = parsed?.lastLive?.n;
                 const usable = parsed?.ok && !parsed.ended && !parsed.unnumberedLive && last != null;
                 if (usable && !simulatedAd) tableAbsorb(lane, parsed, 'backup', 'backup ' + backup.playerType + ' ' + backup.url);
@@ -3034,6 +3093,10 @@
                 if (lane.breakActive) {
                     streamInfo.ActiveBackupPlayerType = backup.playerType;
                     streamInfo.AllBackupsAdLaden = false;
+                    if (backup.playerType === 'autoplay') {
+                        if (!backup.checkAfter) backup.checkAfter = Date.now() + 4000;
+                        if (Date.now() >= backup.checkAfter) tableCheckQuality(streamInfo, lane, backup, realFetch);
+                    }
                 }
                 await sleep(1000);
             }
@@ -3181,6 +3244,7 @@
             lane.backupDelivered = false;
             lane.backupTried.clear();
             lane.backupRounds = 0;
+            lane.qualityTurn = 0;
             lane.backupWaitUntil = 0;
             lane.codecMissing = 0;
             lane.progressAt = now;
@@ -5027,7 +5091,7 @@
         }
         if (localStorage.getItem('matteo12sa_fullQualityFirst') === 'false') {
             FullQualityFirst = false;
-            vaftLog('[AD DEBUG] FullQualityFirst disabled via localStorage — once full quality had ads, the 360p backup goes first');
+            vaftLog('[AD DEBUG] FullQualityFirst disabled via localStorage — no quality checks while autoplay is playing');
         }
         if (localStorage.getItem('matteo12sa_liveTable') === 'false') {
             LiveTable = false;

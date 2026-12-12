@@ -1,5 +1,12 @@
 # Validation et contribution
 
+## Version 39.2.0 — 12 décembre 2026
+
+- `stability.test.cjs` couvre la reprise de qualité, la limite d’une vérification toutes les quatre secondes, la rotation des secours, les cas où aucune demande n’est nécessaire, les résultats incompatibles et les réponses tardives.
+- `live-table.cjs` maintient la pub sur la page, libère le secours mobile et vérifie le changement de flux sans nouveau jeton pour ce secours, sans rechargement et sans recul des numéros.
+- Trois nouveaux défauts volontaires sont détectés sous Node avec `node mutants.cjs --node-only qualite-sans-delai qualite-trop-loin qualite-reponse-tardive`.
+- Essai complémentaire sur le lecteur Twitch avec une publicité simulée de 25 à 70 s et le secours mobile disponible dès 45 s. L’image est revenue en 720p à 55,1 s. Le temps en 360p passe de 45 à 24 s entre les deux essais. Aucun rechargement et aucun des 58 segments marqués comme publicitaires transmis sur la 39.2.0. Un à-coup de 0,30 s a été mesuré au retour. Le critère strict « aucun 360p » reste en échec.
+
 ## Version 39.1.1 — 12 décembre 2026
 
 Les commandes rapides sont indiquées dans la section 39.1.0. Les 107 tests Node et les 238 tests navigateur ont réussi en local. Le scénario supplémentaire d’une pub imitée sur Twitch a toutefois relevé 45 s en 360p alors qu’une meilleure qualité revenait pendant la coupure.

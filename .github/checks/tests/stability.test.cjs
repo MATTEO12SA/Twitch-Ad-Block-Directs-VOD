@@ -123,6 +123,103 @@ test('a finished ad still listed before two live segments does not discard a cle
     assert.ok(lane.rows.get(41)?.backup);
 });
 
+// 39.2.0: the low-quality stream stays active during an optional quality check.
+function autoplayFixture() {
+    const context = backupFixture();
+    const { scope, stream, lane } = context;
+    const low = lane.backup = { playerType: 'autoplay', resolution: '640x360', url: 'low', lastLive: 42 };
+    lane.backupTried.add('autoplay');
+    stream.ActiveBackupPlayerType = 'autoplay';
+    for (const type of scope.BackupPlayerTypes) stream.BackupSessionAdSince[type] = scope.Date.now();
+    scope.tableAbsorb(lane, scope.tableParse(playlist(40).replaceAll('fixture.invalid', 'low.invalid')), 'backup', 'low');
+    return { ...context, low };
+}
+
+test('reclaim quality from a warm session with no token, no duplicate read and no rewrite of listed files', async () => {
+    const { scope, stream, lane, low } = autoplayFixture();
+    let release, requests = 0;
+    const read = () => { requests++; return new Promise(resolve => { release = resolve; }); };
+    const pending = scope.tableCheckQuality(stream, lane, low, read);
+    assert.equal(lane.backup, low);
+    scope.advance(4100);
+    await scope.tableCheckQuality(stream, lane, low, read);
+    assert.equal(requests, 1);
+    release(new Response(playlist(41)));
+    await pending;
+    assert.equal(lane.backup.playerType, 'mobile_feed');
+    assert.equal(lane.rows.get(42).backup.url, 'https://low.invalid/42.ts');
+    assert.equal(lane.rows.get(43).backup.url, 'https://fixture.invalid/43.ts');
+    assert.equal(lane.backupTried.has('autoplay'), false);
+    assert.equal(stream.ActiveBackupPlayerType, 'mobile_feed');
+    assert.deepEqual(scope.messages, []);
+});
+
+test('one higher-quality media read per four seconds, rotating sources without waiting on a failed one', async () => {
+    const { scope, stream, lane, low } = autoplayFixture();
+    const reads = [];
+    const read = async url => {
+        reads.push(url);
+        if (url === 'mobile_feed') throw Error('network');
+        return new Response(playlist(42));
+    };
+    await scope.tableCheckQuality(stream, lane, low, read);
+    scope.advance(3999);
+    await scope.tableCheckQuality(stream, lane, low, read);
+    assert.deepEqual(reads, ['mobile_feed']);
+    assert.equal(lane.backup, low);
+    scope.advance(1);
+    await scope.tableCheckQuality(stream, lane, low, read);
+    assert.deepEqual(reads, ['mobile_feed', 'site']);
+    assert.equal(lane.backup.playerType, 'site');
+});
+
+test('no quality request when switched off, already at target, no warm session, wrong codec or no gain', async () => {
+    for (const mode of ['off', 'target', 'cold', 'codec', 'small', 'retired', 'ended', 'idle']) {
+        const { scope, stream, lane, low } = autoplayFixture();
+        if (mode === 'off') scope.FullQualityFirst = false;
+        if (mode === 'target') stream.Urls[media].Resolution = '640x360';
+        if (mode === 'cold') stream.BackupEncodingsM3U8Cache = [];
+        if (mode === 'codec') stream.Urls[media].Codecs = 'av01.0.12M.08';
+        if (mode === 'small') low.resolution = '2560x1440';
+        if (mode === 'retired') stream.Retired = true;
+        if (mode === 'ended') lane.breakActive = false;
+        if (mode === 'idle') scope.advance(12001);
+        let requests = 0;
+        await scope.tableCheckQuality(stream, lane, low, async () => { requests++; });
+        assert.equal(requests, 0, mode);
+    }
+});
+
+test('an unsuitable higher-quality answer never displaces a working low backup', async () => {
+    const bad = [playlist(37), playlist(44), playlist(42) + commercial, playlist(42) + adTag,
+        playlist(42) + '#EXT-X-ENDLIST\n', playlist(42).replace('LIVE-SEQUENCE:42', 'LIVE-SEQUENCE:x'), '#EXTM3U\n'];
+    for (const body of bad) {
+        const { scope, stream, lane, low } = autoplayFixture();
+        await scope.tableCheckQuality(stream, lane, low, async () => new Response(body));
+        assert.equal(lane.backup, low, body);
+        assert.equal(lane.rows.size, 3);
+    }
+});
+
+test('a late quality answer cannot revive a previous break or replace a new session', async () => {
+    for (const mode of ['end', 'generation', 'cache', 'fallback', 'retired', 'newer low']) {
+        const { scope, stream, lane, low } = autoplayFixture();
+        const read = async () => {
+            if (mode === 'end') lane.breakActive = false;
+            if (mode === 'generation') lane.generation++;
+            if (mode === 'cache') stream.BackupEncodingsM3U8Cache.mobile_feed = null;
+            if (mode === 'fallback') stream.TableDisabled = true;
+            if (mode === 'retired') stream.Retired = true;
+            if (mode === 'newer low') low.lastLive = 48;
+            return new Response(playlist(42));
+        };
+        await scope.tableCheckQuality(stream, lane, low, read);
+        assert.equal(lane.backup, low, mode);
+        assert.equal(lane.rows.size, 3);
+        assert.equal(stream.QualityCheck, false);
+    }
+});
+
 test('one in-flight warm-up is shared with the ad search and released afterwards', async () => {
     const { scope, stream, lane } = engine();
     let tokens = 0, masters = 0;

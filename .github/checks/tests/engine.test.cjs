@@ -148,10 +148,12 @@ const grab = name => legacySource.match(new RegExp('\\n    (?:async )?function '
 //      See stability.test.cjs and the table + page browser tests.
 //  24. 39.1.1: retry compatible streams on enhanced-only players, recognise held ad tails and expired ad markers
 //      on backups, and stop stale token replies before the master request.
+//  25. 39.2.0: during autoplay only, probe one better existing session at most every four seconds, without blocking
+//      the working stream. Ignore stale or disjoint replies. Controlled by the existing FullQualityFirst option.
 test('live engine is upstream vaft 68.5.7 with only the documented changes', { skip: isMutant && 'copie cassée exprès' }, () => {
     const body = legacySource.slice(legacySource.indexOf('// ==/UserScript==') + '// ==/UserScript=='.length).trim();
     assert.equal(crypto.createHash('sha256').update(body).digest('hex'),
-        '514cb2a8729655758902c374668229110a710f1a9a0836eb1e9795a3132eae85');
+        'baefcc28d196e99786dcbcc092267b3bea3a0e6b6e1e93742bf318abe6cc9350');
     // No direct console call is left in the engine: every line goes through vaftLog and carries the MATTEO12SA tag.
     assert.doesNotMatch(body, /console\.(log|error|warn|info|debug)\(/);
     // Test overhaul (Dec 2026): no other line of this test reads the code's text. The fingerprint above already changes

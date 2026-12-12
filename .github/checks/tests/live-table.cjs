@@ -117,7 +117,7 @@ function assertNothingSkipped(r) {
 }
 
 for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
-    test(`${name}: live-number table (39.1.1)`, { timeout: 300000 }, async t => {
+    test(`${name}: live-number table (39.2.0)`, { timeout: 300000 }, async t => {
         const browser = await chromium.launch({ executablePath, headless: true });
         t.after(() => browser.close());
         const open = (storage = {}) => openFakeTwitch(browser, script, { storage: { matteo12sa_debug: '1', matteo12sa_liveTable: 'true', ...storage } });
@@ -309,6 +309,27 @@ for (const [name, executablePath] of testBrowsers({ firstOnly: true })) {
                 assert.ok(r.rows.some(row => row.rewritten && /^#EXT-X-DISCONTINUITY$/m.test(row.text)), 'a cut between the page\'s segments and the backup\'s\n' + r.detail);
                 await fake.expectLine(/^Aucun flux propre en qualité source, passage en 360p$/);
                 await fake.expectLine(/^Fin de la pub/);
+                assert.deepEqual(fake.pageErrors, []);
+            } finally { await fake.close(); }
+        });
+
+        await t.test('39.2: recover full quality while the page is still in an ad, without a new token or reload', async () => {
+            const fake = await open({ matteo12sa_warmBackups: 'false' });
+            try {
+                const state = fake.twitch.state;
+                const types = ['mobile_feed', 'site', 'popout', 'mobile_web', 'embed'];
+                const r = await run(fake, { steps: 22, at: {
+                    2: s => { s.mainAds = s.backupAds = true; s.backupAdsTypes = types; },
+                    9: s => { s.backupAdsTypes = types.slice(1); }
+                } });
+                assertClean(r);
+                assertPaced(r);
+                assertNothingSkipped(r);
+                await fake.expectLine(/^Aucun flux propre en qualité source, passage en 360p$/);
+                await fake.expectLine(/^Secours de meilleure qualité disponible .*mobile_feed/);
+                assert.equal(state.gql.filter(t => t === 'mobile_feed').length, 1);
+                assert.equal(await fake.inWorker(() => Object.values(StreamInfos)[0].ActiveBackupPlayerType), 'mobile_feed');
+                assert.deepEqual(r.messages.filter(m => m.key === 'ReloadPlayer'), []);
                 assert.deepEqual(fake.pageErrors, []);
             } finally { await fake.close(); }
         });

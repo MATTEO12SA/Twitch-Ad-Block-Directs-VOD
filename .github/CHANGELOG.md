@@ -1,5 +1,13 @@
 # Journal des versions
 
+## 39.2.0 — 12 décembre 2026
+
+Pendant une pub, quand seul le secours basse définition (`autoplay`) est disponible, le script peut retrouver une meilleure qualité sans recharger le lecteur. Il vérifie une liste de secours déjà ouverte au maximum toutes les quatre secondes. La lecture en cours continue pendant la vérification, sans nouvelle demande de jeton pour cette recherche.
+
+Le script écarte les listes en retard, incompatibles ou encore publicitaires. Il conserve les morceaux déjà annoncés au lecteur. Le réglage `matteo12sa_fullQualityFirst` à `false` désactive la recherche pendant la lecture du secours basse définition.
+
+Sur le même scénario de pub simulée dans le lecteur Twitch, le temps en 360p était de 45 s avec la 39.1.1 et de 24 s avec la 39.2.0. Les deux essais restent en échec au critère strict « aucun 360p ». Chaque version a été mesurée une fois.
+
 ## 39.1.1 — 12 décembre 2026
 
 - Le script continue de chercher un secours compatible quand le lecteur ne propose aucune variante AVC. Jusqu’ici, une tentative de changement de format impossible pouvait mettre fin à cette recherche.
